@@ -17,7 +17,7 @@ Each folder has its own README with the full details.
 ```
 camera head ──USB HS──┐
 tread probe ──────────┤  BrakeWise board  ──USB FS (one cable)──  phone / tablet / PC
-IMU, button, LEDs ────┘  (STM32H7S3)          ├─ USB network (apps only)
+button, LEDs ─────────┘  (STM32H7S3)          ├─ USB network (apps only)
                                                └─ USB MIDI "Break Tread Tool"
 ```
 

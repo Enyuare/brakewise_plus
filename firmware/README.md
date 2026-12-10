@@ -10,7 +10,7 @@ composite device:
   full-resolution still with `/still`, then `/capture.jpg`. As of firmware
   3.6.0 there is no browser viewer page, and every request must carry the
   app key header (see [Apps only](#apps-only-no-browser-viewing)).
-- **USB MIDI "Break Tread Tool":** buttons, depth, IMU, LEDs and camera
+- **USB MIDI "Break Tread Tool":** buttons, depth, LEDs and camera
   select, compatible with the Break Tread Tool app protocol. **BTN1 records
   a tread-depth measurement** (0.01 mm in SysEx `0x62`, 0.25 mm in CC16).
 
@@ -50,7 +50,7 @@ so the host sees a new wired network connection with no driver to install.
 | `/snapshot.jpg` | Latest frame |
 | `/still` | Take a full-resolution still (`202`; `503` while one is in progress) |
 | `/capture.jpg` | The last still |
-| `/status.json` | Camera, depth, IMU, LED state, last BTN1 measurement |
+| `/status.json` | Camera, depth, LED state, last BTN1 measurement |
 | `/tread.events` | Live tread depth + button-press feed (server-sent events) |
 | `/camera?front` / `/camera?side` | Select camera |
 | `/led?ch=1\|2\|ext&v=0..100` | Illumination |
