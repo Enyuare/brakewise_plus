@@ -239,34 +239,46 @@ private struct DepthPanel: View {
                         sub: "Reported by the tool's encoder") {
                 if tool.depthMm != nil { Pill(text: "Live", color: Ati.ok, dot: true) }
             }
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(tool.depthMm.map { tool.unit.value($0) } ?? "--.--")
-                            .font(.system(size: 52, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(tool.depthMm == nil ? Ati.dim : .white)
-                            .contentTransition(.numericText())
-                        Text(tool.unit.suffix)
-                            .font(.title3)
-                            .foregroundStyle(Ati.dim)
-                    }
-                    Text(tool.depthMm == nil ? "Waiting for a reading" : "Probe pushed in")
-                        .font(.caption)
+            // The reading gets the full width on its own line so values like
+            // "13.31 mm" never wrap; captions and the unit switch sit below.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(tool.depthMm.map { tool.unit.value($0) } ?? "--.--")
+                        .font(.system(size: 52, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(tool.depthMm == nil ? Ati.dim : .white)
+                        .contentTransition(.numericText())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Text(tool.unit.suffix)
+                        .font(.title3)
                         .foregroundStyle(Ati.dim)
-                    if let recorded = tool.recordedDepthMm {
-                        Text(tool.recordedDepthValid
-                             ? "Recorded: \(tool.unit.value(recorded)) \(tool.unit.suffix)"
-                             : "Recorded: invalid")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(tool.recordedDepthValid ? Ati.ok : Ati.dim)
-                    }
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                Spacer()
-                Segmented(
-                    options: DepthUnit.allCases,
-                    selection: Binding(get: { tool.unit }, set: { tool.unit = $0 }),
-                    label: { $0.label }
-                )
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tool.depthMm == nil ? "Waiting for a reading" : "Probe pushed in")
+                            .font(.caption)
+                            .foregroundStyle(Ati.dim)
+                            .lineLimit(1)
+                        if let recorded = tool.recordedDepthMm {
+                            Text(tool.recordedDepthValid
+                                 ? "Recorded: \(tool.unit.value(recorded)) \(tool.unit.suffix)"
+                                 : "Recorded: invalid")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(tool.recordedDepthValid ? Ati.ok : Ati.dim)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Segmented(
+                        options: DepthUnit.allCases,
+                        selection: Binding(get: { tool.unit }, set: { tool.unit = $0 }),
+                        label: { $0.label }
+                    )
+                    .fixedSize()
+                }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
