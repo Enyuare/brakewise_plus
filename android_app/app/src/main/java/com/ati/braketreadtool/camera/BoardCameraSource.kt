@@ -375,6 +375,8 @@ class BoardCameraSource(context: Context) : CameraSource {
         conn.readTimeout = readTimeoutMs
         conn.useCaches = false
         conn.setRequestProperty("Connection", "close")
+        // Firmware 3.6.0+ answers only requests that carry the app key.
+        conn.setRequestProperty(APP_KEY_HEADER, APP_KEY)
         return conn
     }
 
@@ -414,6 +416,11 @@ class BoardCameraSource(context: Context) : CameraSource {
     companion object {
         private const val TAG = "BoardCameraSource"
         const val BOARD_HOST = "192.168.7.1"
+
+        /** Sent on every request; the tool (fw 3.6.0+) refuses requests
+         *  without it, so the tool can only be used from the apps. */
+        const val APP_KEY_HEADER = "X-BrakeWise-Key"
+        const val APP_KEY = "bef241eb9bdc4382b2815fabdd5bd23a"
         private const val DEFAULT_BOUNDARY = "brakewiseframe"
         private const val CONNECT_TIMEOUT_MS = 1500
         private const val READ_TIMEOUT_MS = 3000

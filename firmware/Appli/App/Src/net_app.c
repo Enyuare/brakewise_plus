@@ -33,13 +33,25 @@
 #include "netif/ethernet.h"
 
 #include <stdio.h>
+#include <ctype.h>
 #include <string.h>
 
 #define INIT_IP4(a, b, c, d) { PP_HTONL(LWIP_MAKEU32(a, b, c, d)) }
 
 #define HTTP_PORT            80U
 #define HTTP_MAX_CONN        8U      /* a page holds 2 (video + tread) plus a poll; leave room for a second tab */
-#define HTTP_REQ_MAX         256U
+#define HTTP_REQ_MAX         768U    /* request line + all headers (app key check); app requests are ~250-400 B */
+
+/* Apps only (3.6.0): no browser viewer page, and every request must carry
+   the app key header. A browser cannot add the header when an address is
+   typed in, so the tool cannot be viewed from a browser. This keeps casual
+   viewers out; it is not a security boundary (the key ships inside the
+   apps). Set HTTP_VIEWER_PAGE to 1 and HTTP_REQUIRE_APP_KEY to 0 to bring
+   back the browser page for bench work. */
+#define HTTP_VIEWER_PAGE      0
+#define HTTP_REQUIRE_APP_KEY  1
+#define HTTP_APP_KEY_HEADER   "x-brakewise-key:"
+#define HTTP_APP_KEY          "bef241eb9bdc4382b2815fabdd5bd23a"
 #define HTTP_HDR_MAX         320U
 #define PLACEHOLDER_PERIOD   1000U   /* ms between placeholder frames */
 /* A /stream or /tread.events client whose queued data has not been
@@ -523,6 +535,7 @@ static void Http_QueueJpeg(HttpConn_t *c, const uint8_t *jpeg, uint32_t len,
  * Routes
  *--------------------------------------------------------------------*/
 
+#if HTTP_VIEWER_PAGE
 static const char g_index_html[] =
   "<!doctype html><html><head><meta charset=utf-8>"
   "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -659,6 +672,7 @@ static const char g_index_html[] =
   "let j=await r.json();cw(j.frame_seq);"
   "document.getElementById('s').textContent=JSON.stringify(j,null,1)}catch(e){}}"
   "setInterval(st,1000);st();</script></body></html>";
+#endif /* HTTP_VIEWER_PAGE */
 
 /* GET /tread.json: the tread probe alone, small enough to poll at 5 Hz
    next to the video stream. */
@@ -784,8 +798,60 @@ static int Http_QueryInt(const char *query, const char *key, int fallback)
   return any ? v : fallback;
 }
 
+#if HTTP_REQUIRE_APP_KEY
+/* True if a header line "X-BrakeWise-Key: <HTTP_APP_KEY>" follows the
+   request line (header name case-insensitive, value exact). */
+static bool Http_HasAppKey(const char *req)
+{
+  static const char name[] = HTTP_APP_KEY_HEADER;
+  const uint32_t name_len = sizeof(name) - 1U;
+  const uint32_t key_len = sizeof(HTTP_APP_KEY) - 1U;
+  const char *line = strstr(req, "\r\n");
+
+  while (line != NULL)
+  {
+    line += 2;
+    if ((line[0] == '\r') || (line[0] == '\0'))
+    {
+      break;  /* end of headers */
+    }
+
+    uint32_t i = 0U;
+    while ((i < name_len) && (line[i] != '\0') &&
+           ((char)tolower((unsigned char)line[i]) == name[i]))
+    {
+      i++;
+    }
+
+    if (i == name_len)
+    {
+      const char *v = &line[name_len];
+      while ((*v == ' ') || (*v == '\t'))
+      {
+        v++;
+      }
+      return (strncmp(v, HTTP_APP_KEY, key_len) == 0) &&
+             ((v[key_len] == '\r') || (v[key_len] == ' ') || (v[key_len] == '\t'));
+    }
+
+    line = strstr(line, "\r\n");
+  }
+
+  return false;
+}
+#endif
+
 static void Http_Route(HttpConn_t *c)
 {
+#if HTTP_REQUIRE_APP_KEY
+  if (!Http_HasAppKey(c->req))
+  {
+    static const char denied[] = "BrakeWise app required\n";
+    Http_SendSimple(c, "403 Forbidden", "text/plain", denied, sizeof(denied) - 1U);
+    return;
+  }
+#endif
+
   char *path = &c->req[4];  /* after "GET " */
   char *end = strchr(path, ' ');
 
@@ -805,12 +871,15 @@ static void Http_Route(HttpConn_t *c)
     query = "";
   }
 
+#if HTTP_VIEWER_PAGE
   if ((strcmp(path, "/") == 0) || (strcmp(path, "/index.html") == 0))
   {
     Http_SendSimple(c, "200 OK", "text/html; charset=utf-8", g_index_html,
                     sizeof(g_index_html) - 1U);
   }
-  else if (strcmp(path, "/stream") == 0)
+  else
+#endif
+  if (strcmp(path, "/stream") == 0)
   {
     int n = snprintf(c->hdr, sizeof(c->hdr),
                      "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; "
@@ -1118,8 +1187,8 @@ static err_t Http_OnRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     c->req_len = (uint16_t)(c->req_len + n);
     c->req[c->req_len] = '\0';
 
-    /* The request line is all we need. */
-    if ((strstr(c->req, "\r\n") != NULL) || (c->req_len >= (sizeof(c->req) - 1U)))
+    /* Wait for the whole header block: the app key is a header. */
+    if ((strstr(c->req, "\r\n\r\n") != NULL) || (c->req_len >= (sizeof(c->req) - 1U)))
     {
       if (strncmp(c->req, "GET ", 4) == 0)
       {

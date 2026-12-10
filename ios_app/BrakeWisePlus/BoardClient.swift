@@ -17,6 +17,18 @@ enum Board {
     static func url(_ path: String) -> URL {
         URL(string: "http://\(host)\(path)")!
     }
+
+    /// Sent on every request: the tool (firmware 3.6.0+) refuses requests
+    /// without it, so it can only be used from the apps, not a browser.
+    static let appKeyHeader = "X-BrakeWise-Key"
+    static let appKey = "bef241eb9bdc4382b2815fabdd5bd23a"
+
+    /// URLSession configuration that carries the app key on every request.
+    static func sessionConfig() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpAdditionalHeaders = [appKeyHeader: appKey]
+        return cfg
+    }
 }
 
 struct BoardStatus: Decodable {
@@ -48,7 +60,7 @@ final class BoardClient: @unchecked Sendable {
     private let session: URLSession
 
     init() {
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = Board.sessionConfig()
         cfg.timeoutIntervalForRequest = 4
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpMaximumConnectionsPerHost = 2
@@ -162,7 +174,7 @@ final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private func connect() {
         guard running else { return }
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = Board.sessionConfig()
         cfg.timeoutIntervalForRequest = 8 // the stream pauses ~1-2 s while a still is taken
         cfg.timeoutIntervalForResource = 7 * 24 * 3600
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: delegateQueue)
@@ -280,7 +292,7 @@ final class TreadStream: @unchecked Sendable {
             DispatchQueue.main.async { self?.onButtonCount?(count) }
         }
         task = Task.detached(priority: .userInitiated) {
-            let cfg = URLSessionConfiguration.ephemeral
+            let cfg = Board.sessionConfig()
             cfg.timeoutIntervalForRequest = 5
             cfg.timeoutIntervalForResource = 7 * 24 * 3600
             let session = URLSession(configuration: cfg)

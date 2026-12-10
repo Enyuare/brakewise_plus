@@ -17,7 +17,7 @@ Each folder has its own README with the full details.
 ```
 camera head ──USB HS──┐
 tread probe ──────────┤  BrakeWise board  ──USB FS (one cable)──  phone / tablet / PC
-IMU, button, LEDs ────┘  (STM32H7S3)          ├─ USB network: http://192.168.7.1
+IMU, button, LEDs ────┘  (STM32H7S3)          ├─ USB network (apps only)
                                                └─ USB MIDI "Break Tread Tool"
 ```
 
@@ -25,10 +25,14 @@ The board appears to the host as one composite USB device. No driver is
 needed:
 
 - **USB network (CDC-NCM):** the board is `192.168.7.1` and gives the host
-  an address by DHCP. Open `http://192.168.7.1/` in a browser for the live
-  video, lens switch, lights, tread depth and the button prompt. Apps use
-  the same HTTP endpoints: `/stream`, `/still` and `/capture.jpg`,
-  `/tread.events`, `/status.json`, `/camera`, `/led` and `/button`.
+  an address by DHCP. It serves video and pictures over HTTP **to the
+  BrakeWise apps only**: the apps use `/stream`, `/still` and
+  `/capture.jpg`, `/tread.events`, `/status.json`, `/camera`, `/led` and
+  `/button`. From firmware 3.6.0 there is no browser viewer page, and every
+  request must carry an `X-BrakeWise-Key` header that is built into the
+  apps, so the tool cannot be viewed by typing the address into a browser.
+  This keeps users in the apps; it is not a security boundary, since the key
+  ships inside the apps.
 - **USB MIDI:** tool events go out on CC 16 (tread depth, picture ready,
   button menu). Commands come in on CC 17 and CC 19–23 (lights, lens,
   telemetry rate, button choice). SysEx carries storage, telemetry, picture
@@ -98,8 +102,8 @@ later for the button prompt.
 
 ## Status
 
-- Firmware 3.5.0 has run on board SN001; 3.5.1 adds only the per-board LED
-  swap. Bring-up results are in the BrakeWise V1 Main PCB test report
-  (SN001) on Confluence.
+- Firmware 3.6.0 (apps only, no browser viewer) runs on the first V1 boards;
+  3.5.1 added the per-board LED swap, 3.6.0 the app-key gate. Bring-up
+  results are in the BrakeWise V1 Main PCB test report (SN001) on Confluence.
 - The Android app is tested on the tablet with the board.
 - The iPhone app has not yet been built or tested.
