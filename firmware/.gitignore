@@ -1,0 +1,15 @@
+# Build output
+build/
+Boot/build/
+Appli/build/
+ExtMemLoader/build/
+
+# Local backups and debug logs
+backups/
+*.bak
+*.orig
+gdbClient_log.txt
+stlinkgdbserver_log.txt
+
+# Built by the "Build all" task
+*.stldr

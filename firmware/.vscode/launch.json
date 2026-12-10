@@ -1,0 +1,68 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Appli (flash Boot + Appli, stop at Appli main)",
+      "type": "stlinkgdbtarget",
+      "request": "launch",
+      "origin": "snippet",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Build all (Boot + Appli + ExtMemLoader)",
+      "preBuild": "",
+      "deviceName": "STM32H7S3V8Tx",
+      "deviceCore": "Cortex-M7",
+      "svdPath": "/opt/st/stm32cubeclt_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H7S.svd",
+      "serverExe": "/opt/st/stm32cubeclt_1.23.0/STLink-gdb-server/bin/ST-LINK_gdbserver",
+      "serverCubeProgPath": "/opt/st/stm32cubeclt_1.23.0/STM32CubeProgrammer/bin",
+      "serverInterface": "SWD",
+      "serverReset": "Connect under reset",
+      "serverVerify": true,
+      "serverExtLoader": [
+        { "loader": "${workspaceFolder}/ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr", "initialize": true }
+      ],
+      "imagesAndSymbols": [
+        { "imageFileName": "${workspaceFolder}/Boot/build/BrakeWise_Plus_Boot.elf" },
+        { "imageFileName": "${workspaceFolder}/Appli/build/BrakeWise_Plus_Appli.elf",
+          "symbolFileName": "${workspaceFolder}/Appli/build/BrakeWise_Plus_Appli.elf" }
+      ],
+      "runEntry": "main",
+      "serverRtos": { "enabled": false }
+    },
+    {
+      "name": "Debug Boot only (internal flash)",
+      "type": "stlinkgdbtarget",
+      "request": "launch",
+      "origin": "snippet",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Build all (Boot + Appli + ExtMemLoader)",
+      "preBuild": "",
+      "deviceName": "STM32H7S3V8Tx",
+      "deviceCore": "Cortex-M7",
+      "svdPath": "/opt/st/stm32cubeclt_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H7S.svd",
+      "serverExe": "/opt/st/stm32cubeclt_1.23.0/STLink-gdb-server/bin/ST-LINK_gdbserver",
+      "serverCubeProgPath": "/opt/st/stm32cubeclt_1.23.0/STM32CubeProgrammer/bin",
+      "serverInterface": "SWD",
+      "serverReset": "Connect under reset",
+      "imagesAndSymbols": [
+        { "imageFileName": "${workspaceFolder}/Boot/build/BrakeWise_Plus_Boot.elf",
+          "symbolFileName": "${workspaceFolder}/Boot/build/BrakeWise_Plus_Boot.elf" }
+      ],
+      "runEntry": "main",
+      "serverRtos": { "enabled": false }
+    },
+    {
+      "name": "Attach to running Appli",
+      "type": "stlinkgdbtarget",
+      "request": "attach",
+      "origin": "snippet",
+      "cwd": "${workspaceFolder}",
+      "preBuild": "",
+      "deviceName": "STM32H7S3V8Tx",
+      "deviceCore": "Cortex-M7",
+      "svdPath": "/opt/st/stm32cubeclt_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H7S.svd",
+      "imagesAndSymbols": [
+        { "symbolFileName": "${workspaceFolder}/Appli/build/BrakeWise_Plus_Appli.elf" }
+      ]
+    }
+  ]
+}

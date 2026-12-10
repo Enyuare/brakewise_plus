@@ -1,0 +1,48 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "env": { "PATH": "/opt/st/stm32cubeclt_1.23.0/GNU-tools-for-STM32/bin:/opt/st/stm32cubeclt_1.23.0/CMake/bin:/opt/st/stm32cubeclt_1.23.0/Ninja/bin:/opt/st/stm32cubeclt_1.23.0/STM32CubeProgrammer/bin:${env:PATH}" }
+  },
+  "tasks": [
+    {
+      "label": "Build all (Boot + Appli + ExtMemLoader)",
+      "type": "shell",
+      "command": "cmake --preset Debug && cmake --build --preset Debug && cp ExtMemLoader/build/BrakeWise_Plus_ExtMemLoader.elf ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Clean",
+      "type": "shell",
+      "command": "rm -rf build Boot/build Appli/build ExtMemLoader/build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Flash Boot (internal flash)",
+      "type": "shell",
+      "command": "STM32_Programmer_CLI -c port=SWD mode=UR -w Boot/build/BrakeWise_Plus_Boot.elf -v",
+      "dependsOn": "Build all (Boot + Appli + ExtMemLoader)",
+      "problemMatcher": []
+    },
+    {
+      "label": "Flash Appli (external MX25L3233F)",
+      "type": "shell",
+      "command": "STM32_Programmer_CLI -c port=SWD mode=UR -el ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr -w Appli/build/BrakeWise_Plus_Appli.elf -v -rst",
+      "dependsOn": "Build all (Boot + Appli + ExtMemLoader)",
+      "problemMatcher": []
+    },
+    {
+      "label": "Flash all",
+      "type": "shell",
+      "command": "STM32_Programmer_CLI -c port=SWD mode=UR -w Boot/build/BrakeWise_Plus_Boot.elf -v && STM32_Programmer_CLI -c port=SWD mode=UR -el ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr -w Appli/build/BrakeWise_Plus_Appli.elf -v -rst",
+      "dependsOn": "Build all (Boot + Appli + ExtMemLoader)",
+      "problemMatcher": []
+    },
+    {
+      "label": "List ST-LINK probes",
+      "type": "shell",
+      "command": "STM32_Programmer_CLI -l st-link",
+      "problemMatcher": []
+    }
+  ]
+}
