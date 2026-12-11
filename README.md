@@ -6,7 +6,7 @@ connects to a phone, tablet or computer over one USB-C cable.
 
 | Folder | What it is |
 |---|---|
-| [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.5.1): Boot, Appli and ExtMemLoader |
+| [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.6.0): Boot, Appli and ExtMemLoader |
 | [`android_app/`](android_app/) | Android tablet app (Kotlin, Jetpack Compose) |
 | [`ios_app/`](ios_app/) | iPhone app (SwiftUI, built on a Mac) |
 
@@ -45,7 +45,7 @@ connected, the button switches the lens.
 
 The full protocol is in
 [`firmware/APP_INTERFACE_BRAKEWISE_PLUS.md`](firmware/APP_INTERFACE_BRAKEWISE_PLUS.md)
-and in the Interface Control Document v1.3 (fw 3.5.0).
+and in the Interface Control Document v1.3 (fw 3.6.0).
 
 ## Firmware
 
@@ -72,11 +72,11 @@ reset (`mode=UR`), and at 100 kHz on the current boards. If it reports "No
 STM32 target found", run the command again. The same steps are VS Code tasks
 in `firmware/.vscode/tasks.json`.
 
-**Per-board LED wiring:** on board `BTT-003F00563233510B33333539` the
-illumination LED was moved to the LED_PWM_2 pad, so the firmware swaps LED 1
-and LED 2 on that board only. Add a board's USB serial number to
-`k_led_swapped_uids` in `firmware/Appli/App/Src/board_io.c` if it gets the
-same rework.
+**LED wiring:** all boards have the LED rework, so the firmware drives
+logical LED 1 (the apps' CC17 / `/led?ch=1`) from the LED_PWM_2 pad and
+LED 2 from the LED_PWM pad. This mapping is fixed for every board in
+`BoardIO_SetLedPercent` (`firmware/Appli/App/Src/board_io.c`); the apps just
+use LED 1 and LED 2 and need no change.
 
 ## Android app
 
