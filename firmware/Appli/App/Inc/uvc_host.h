@@ -10,10 +10,11 @@
   * microframe (wMaxPacketSize <= 1024). Complete JPEG frames go to
   * frame_store.c.
   *
-  * Preview mode: the MJPEG frame closest to 640x480 without exceeding it
-  * (the phone link is 12 Mbit/s full-speed USB, so more resolution only
-  * costs frame rate), at the slowest interval that is still >= 15 fps if
-  * the camera offers one.
+  * Preview mode: the MJPEG frame closest to 1280x720 without exceeding it
+  * (else the smallest larger one), at the shortest interval of 66.67 ms or
+  * longer (<= 15 fps) the camera offers, else its longest interval. The
+  * phone link is 12 Mbit/s full-speed USB, so the delivered frame rate is
+  * lower and depends on the JPEG size.
   *
   * Still mode (GET /still): the preview stops, the camera is renegotiated to its
   * largest MJPEG frame, the first frames are skipped while exposure

@@ -71,9 +71,9 @@
 
 #define MAX_ALTS                  16U
 #define MAX_FRAMES                24U
-#define TARGET_WIDTH              1280U  /* EXPERIMENT 2026-12-09: 720p live, was 640 */
-#define TARGET_HEIGHT             720U   /* was 480 */
-#define LIVE_INTERVAL_100NS       666666U   /* preview: >= 15 fps period */
+#define TARGET_WIDTH              1280U  /* live video 1280x720 (was 640x480 before 2026-12-09) */
+#define TARGET_HEIGHT             720U
+#define LIVE_INTERVAL_100NS       666666U   /* preview: <= 15 fps (66.67 ms period or longer) */
 #define STILL_INTERVAL_100NS      1000000U  /* still: <= 10 fps, less bandwidth */
 
 /* Frames thrown away after switching to the still mode while the camera's
@@ -288,7 +288,7 @@ static uint32_t Uvc_Area(const UvcFrame_t *f)
   return (uint32_t)f->width * f->height;
 }
 
-/* Preview: 640x480 exactly, else the largest that fits in it, else the
+/* Preview: 1280x720 exactly, else the largest that fits in it, else the
    smallest larger one. Still candidates: every frame larger than the
    preview, biggest first. */
 static void Uvc_ChooseFrames(void)

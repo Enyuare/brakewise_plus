@@ -9,9 +9,9 @@
   *
   *   offset 0                                                   FRAME_POOL_SIZE
   *   |<------------------ full-resolution still ------------------>|
-  *   |               |<- live 0 ->|<- live 1 ->|<- live 2 ->|<- live 3 ->|
+  *   |               |<- live 0 ->|<- live 1 ->|<- live 2 ->|
   *
-  * Live frames (the 640x480 preview) use four fixed buffers at the top of
+  * Live frames (the 1280x720 preview) use three fixed buffers at the top of
   * the pool. At any time one may be being written by the camera, one is the
   * latest complete frame, one may be pinned as the still capture, and any
   * number may be referenced by HTTP clients still sending them. The writer
@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define FRAME_STORE_COUNT      3U    /* EXPERIMENT 2026-12-09 720p live: was 4 */
+#define FRAME_STORE_COUNT      3U    /* 720p live (was 4 at 640x480) */
 #define FRAME_STORE_CAPACITY   (136U * 1024U)  /* was 80 KB; 3 x 136 = 408 KB <= pool */
 #define FRAME_POOL_SIZE        (416U * 1024U)
 #define FRAME_STORE_STILL      FRAME_STORE_COUNT   /* index of the still */
