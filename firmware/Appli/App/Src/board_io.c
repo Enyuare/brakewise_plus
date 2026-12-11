@@ -37,34 +37,11 @@
 #define LED_PWM_COUNTER_HZ   10000000U
 #define LED_PWM_PERIOD       500U
 
-/* Per-board LED rework (3.5.1). Boards listed here had the illumination LED
-   moved from the LED_PWM pad to the LED_PWM_2 pad: on them logical LED 1
-   (what the apps control: CC17, /led?ch=1) drives LED_PWM_2 (PB11) and
-   LED 2 drives LED_PWM (PB10). Every other board keeps the original wiring.
-   Each entry is the 96-bit UID, the same 24 hex digits as the USB serial
-   "BTT-<uid0><uid1><uid2>". */
-static const uint32_t k_led_swapped_uids[][3] = {
-  { 0x003F0056U, 0x3233510BU, 0x33333539U },  /* BTT-003F00563233510B33333539 */
-};
-
-static bool g_led_pads_swapped;
-
-static bool BoardIO_BoardHasLedSwap(void)
-{
-  volatile uint32_t const *uid = (volatile uint32_t const *)UID_BASE;
-
-  for (size_t i = 0U; i < (sizeof(k_led_swapped_uids) / sizeof(k_led_swapped_uids[0])); i++)
-  {
-    if ((uid[0] == k_led_swapped_uids[i][0]) &&
-        (uid[1] == k_led_swapped_uids[i][1]) &&
-        (uid[2] == k_led_swapped_uids[i][2]))
-    {
-      return true;
-    }
-  }
-
-  return false;
-}
+/* Illumination LED wiring. All boards have the LED rework (originally a
+   per-board fix in 3.5.1, now applied to every board): logical LED 1 — what
+   the apps control via CC17 and /led?ch=1 — drives LED_PWM_2 (PB11), and
+   LED 2 drives LED_PWM (PB10). The two PWM pads are mapped to the opposite
+   timer channels in BoardIO_SetLedPercent below. */
 
 /* EXT_LED dimming. PM0 has no timer output, so TIM2 (already running the
    LED PWM at 20 kHz) raises two interrupts per period: update -> pin high,
@@ -168,8 +145,6 @@ static uint32_t BoardIO_Tim2ClockHz(void)
 void BoardIO_Init(void)
 {
   BoardIO_LasersOff();
-
-  g_led_pads_swapped = BoardIO_BoardHasLedSwap();
 
   /* Illumination PWM. CubeMX leaves TIM2 free-running at full clock. */
   uint32_t prescaler = (BoardIO_Tim2ClockHz() / LED_PWM_COUNTER_HZ);
@@ -294,14 +269,11 @@ void BoardIO_SetLedPercent(BoardLed_t led, uint8_t percent)
     return;
   }
 
-  bool on_pad_2 = (led == BOARD_LED_PWM_2);
-
-  if (g_led_pads_swapped)
-  {
-    on_pad_2 = !on_pad_2;   /* reworked board, see k_led_swapped_uids */
-  }
-
-  uint32_t channel = on_pad_2 ? TIM_CHANNEL_4 : TIM_CHANNEL_3;
+  /* All boards have the LED rework: LED 1 (LED_PWM) drives the LED_PWM_2 pad
+     on TIM channel 4, and LED 2 (LED_PWM_2) drives the LED_PWM pad on
+     channel 3. */
+  bool is_led2 = (led == BOARD_LED_PWM_2);
+  uint32_t channel = is_led2 ? TIM_CHANNEL_3 : TIM_CHANNEL_4;
 
   g_led_percent[(led == BOARD_LED_PWM_2) ? 1 : 0] = percent;
   __HAL_TIM_SET_COMPARE(&htim2, channel, BoardIO_DutyCounts(percent));
