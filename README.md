@@ -7,8 +7,7 @@ connects to a phone, tablet or computer over one USB-C cable.
 | Folder | What it is |
 |---|---|
 | [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.7.13): Boot (with USB update), Appli and ExtMemLoader |
-| [`mobile_inspection_app/`](mobile_inspection_app/) | BrakeWise inspection app 1.4.6 (Expo / React Native, Android and iPhone); the app is in `apps/mobile-inspection` |
-| [`android_app/`](android_app/) | Older Android tablet app (Kotlin, Jetpack Compose) |
+| [`android_app/`](android_app/) | BrakeWise inspection app 1.4.6 for the Android tablet (Expo / React Native, `com.ati_inc.brakewise`); the app is in `apps/mobile-inspection`. The older BrakeWise Plus Kotlin app is on the branch `brakewise-plus-android-app` |
 | [`ios_app/`](ios_app/) | BrakeWise inspection app 1.4.6 set up for iPhone: personal signing, BrakeWise Plus tool only for brake and note photos; see [`ios_app/IPHONE.md`](ios_app/IPHONE.md). The older SwiftUI app is in git history |
 
 Each folder has its own README with the full details.
@@ -90,36 +89,25 @@ LED_PWM pad.
 **Bench scripts:** `firmware/benchmarks/stream_fps/` has the UDP link test
 (`udp_link_test.py`), frame-rate tools and their results.
 
-## BrakeWise inspection app (Expo)
+## Android app
+
+The BrakeWise inspection app 1.4.6 (Expo), in `android_app/`:
 
 ```
-cd mobile_inspection_app
+cd android_app
 bun install
 cd apps/mobile-inspection
 bun run build:android
 ```
 
-See `mobile_inspection_app/README.md` and `apps/mobile-inspection/CLAUDE.md`.
-Version 1.4.6 uses the UDP link (`BoardUdp.kt` / `BoardUdp.swift`), saves
-pictures uncropped at 1280x720, has light buttons (Off/25/50/75/100 %) and
-shows the live tread depth over MIDI. Tested on the Android tablet; the
-Swift side has not been compiled yet.
+See `android_app/README.md` and `android_app/apps/mobile-inspection/CLAUDE.md`.
+Version 1.4.6 uses the UDP link (`BoardUdp.kt`), saves pictures uncropped
+at 1280x720, has light buttons (Off/25/50/75/100 %) and shows the live
+tread depth over MIDI. The tablet needs USB host, MIDI and USB network
+support for the tool's CDC-NCM interface.
 
-## Older Android app
-
-Needs the Android SDK (path in `android_app/local.properties`, never
-committed) and a JDK, for example the one bundled with Android Studio.
-
-```
-cd android_app
-./gradlew assembleDebug
-./gradlew test
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-The tablet needs USB host, MIDI support and USB network support for the
-tool's CDC-NCM interface. Pictures are saved to Photos under
-`Pictures/BrakeWise`.
+The older BrakeWise Plus Kotlin app (`com.ati.braketreadtool`) was removed
+from `main`; it is kept on the branch `brakewise-plus-android-app`.
 
 ## iPhone app
 
@@ -134,6 +122,5 @@ with Xcode, Node and Bun. Follow the steps in
   tools. Bring-up results are in the BrakeWise V1 Main PCB test report
   (SN001) on Confluence.
 - The Expo inspection app 1.4.6 is tested on the Android tablet with the tool.
-- The older Kotlin app was moved to UDP but not tested on the tablet.
 - The iPhone build of the inspection app installs and runs on an iPhone 16; brake and note photos use only the BrakeWise Plus tool.
 - The IMU (ICM-42686-P) is on the board but not tested yet.

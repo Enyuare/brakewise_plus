@@ -1,61 +1,110 @@
-# ATI Brake/Tread Tool — Android App
+# BrakeWise Monorepo
 
-Tablet-side application for the ATI handheld brake/tread inspection tool. The
-STM32-based tool connects over USB-C, enumerates as a class-compliant **USB MIDI
-1.0** device (current product string: `Break Tread Tool`), and streams
-tread-depth measurements and events to the app as MIDI Control Change messages.
+Welcome to the **BrakeWise** monorepo! This repository houses the entire BrakeWise ecosystem, unified under a high-performance **Bun**-powered monorepo structure. By bringing all components of the codebase together, we streamline our dependency management, enable seamless code sharing, and unify testing and deployment pipelines.
 
-The app also sends commands back to the tool: illumination LED brightness
-(`B0 11 VV`, 0–100%) and a lasers-off request (`B0 12 VV`).
+## Project Overview
 
-The protocol contract between firmware and app lives in **[docs/ICD.md](docs/ICD.md)**
-— including the list of open questions neither side should guess at. The
-matching STM32 firmware is a separate repo (`ati/break-tread-tool`); any
-protocol change must land in `docs/ICD.md` before either side implements it.
+BrakeWise is a comprehensive brake inspection and reporting system. It consists of three primary components:
 
-## Stack
+1. **`apps/mobile-inspection`** (Technician Mobile App)
+   - **What it is:** A React Native mobile app (via Expo SDK 57 / React Native 0.86) built specifically for service technicians.
+   - **Functionality:** Allows technicians to create sessions, capture tire/brake photos using a USB borescope (or built-in camera), soft-delete bad takes, and receive real-time, AI-powered brake pad thickness measurements (scoring) from the backend.
+   - **Core Tech:** React Native, Expo Router, NativeWind (Tailwind CSS), expo-sqlite + Drizzle ORM, custom UVC camera drivers (Android) & Vision Camera (iOS).
 
-- Jetpack Compose (Kotlin, Kotlin DSL build), min SDK 24, package `com.ati.braketreadtool`
-- Native `android.media.midi` — no third-party MIDI libraries
-- Target device: Android tablet with USB host support and `android.software.midi`
-  (declared `required="false"` in the manifest so emulators still install; the
-  deployment tablet must actually support both)
+2. **`apps/web-dashboard`** (Customer Portal & Server)
+   - **What it is:** A lightweight customer dashboard served by Bun on Google Cloud Run, backed by Google BigQuery.
+   - **Functionality:** Provides a secure, unguessable GUID-based URL for each shop to view their aggregate brake inspection reports, interactive status tables, and the original inspection photos with the brake result drawn on them.
+   - **Core Tech:** Bun (`Bun.serve`), React 19 + TypeScript (static build), Google BigQuery (JSON-backed GCS tables), Docker, Google Cloud Run.
 
-## Layout
+3. **`packages/shared`** (Shared Business Logic & Types)
+   - **What it is:** A shared, platform-agnostic TypeScript package containing cross platform domain types, configuration schemas, mathematical scoring thresholds, and state machine transitions.
+   - **Benefit:** Eliminates duplication between the native app and the web dashboard (e.g., ensuring measurement-to-status calculations match perfectly on both devices).
 
-| Path | Purpose |
-|------|---------|
-| `app/src/main/java/com/ati/braketreadtool/protocol/` | Pure-Kotlin ICD decoder (`ToolProtocol`) and stateful MIDI byte-stream parser (`MidiPacketParser`). No Android imports; fully unit-tested. |
-| `app/src/main/java/com/ati/braketreadtool/midi/` | `ToolEventSource` abstraction, the real `MidiToolConnection`, and `SimulatedToolConnection` for hardware-free development. |
-| `app/src/main/java/com/ati/braketreadtool/camera/` | `CameraSource` abstraction, the UVC implementation, and a hardware-free fake. Captures a still on each ICD Capture Image event. |
-| `app/src/test/` | JUnit tests for the protocol core (decode table, message fragmentation, running status). |
-| `docs/ICD.md` | Interface Control Document as implemented, plus open questions. |
+---
 
-## Build & test
+## Monorepo Layout
 
+```text
+brakewise/
+├── package.json              # Monorepo root configuration (Bun workspaces)
+├── bunfig.toml               # Bun configuration
+├── README.md                 # This file
+├── ARCHITECTURE.md           # Monorepo architecture & shared core guide
+├── apps/
+│   ├── mobile-inspection/    # Mobile app (technician portal)
+│   └── web-dashboard/        # Customer web dashboard
+└── packages/
+    └── shared/                 # Shared TypeScript models, logic & scoring rules
 ```
-./gradlew assembleDebug
-./gradlew test
+
+---
+
+## Getting Started & Commands
+
+This repository uses **Bun Workspaces** for lightning-fast package management and unified scripts execution. You can install all dependencies and run workspace scripts directly from the monorepo root.
+
+### 1. Install Dependencies
+
+Installs all dependencies across all apps and packages inside the monorepo and links workspaces:
+```bash
+bun install
 ```
 
-Requires an Android SDK (path in your local `local.properties`, never committed)
-and a JDK — the Android Studio bundled JBR works
-(`JAVA_HOME=C:\Program Files\Android\Android Studio\jbr` on a default Windows
-install).
+### 2. Workspace Scripts
 
-## Simulator mode
+Use the following commands from the root directory to run, build, or test specific apps inside the monorepo.
 
-Real hardware is not always available, so the app includes a simulator source
-behind the same `ToolEventSource` interface as the USB connection. It replays
-exact ICD wire bytes (`B0 10 VV`, fragmented, with running status) through the
-real parser, so the full pipeline and UI can be exercised on an emulator.
+#### **Web Dashboard (`apps/web-dashboard`)**
 
-## Contributing
+- **Start Development Server** (with hot-reloading for server & client):
+  ```bash
+  bun run dev:web
+  ```
+- **Build Production Assets** (compiles & bundles static frontend):
+  ```bash
+  bun run build:web
+  ```
+- **Run Production Server**:
+  ```bash
+  bun run start:web
+  ```
 
-- Never commit to `main`; short-lived `feat/`, `fix/`, `chore/`, `docs/`,
-  `test/` branches with one PR each (`gh` CLI).
-- Conventional Commits; small, scoped commits.
-- `./gradlew assembleDebug` and `./gradlew test` must pass before opening a PR.
-- Protocol behavior comes from `docs/ICD.md` — implement the ICD as written and
-  flag discrepancies; never adjust the protocol because a different design
-  would be cleaner.
+#### **Mobile Inspection (`apps/mobile-inspection`)**
+
+- **Start Development Server (Metro Bundler)**:
+  ```bash
+  bun run start:mobile
+  ```
+- **Build Android Native Project**:
+  ```bash
+  bun run build:android
+  ```
+- **Build iOS Native Project for Xcode**:
+  ```bash
+  bun run build:ios
+  ```
+- **Run Unit Tests**:
+  ```bash
+  bun run test:mobile
+  ```
+- **Run Linter**:
+  ```bash
+  bun run lint:mobile
+  ```
+
+For local iOS builds, make sure macOS is using full Xcode, not only Command Line Tools:
+
+```bash
+xcode-select -p
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+After `bun run build:ios`, open `apps/mobile-inspection/ios/BrakeWise.xcworkspace` in Xcode to install on a local device.
+
+---
+
+## Technical Documentation
+
+For details on the monorepo design, core business rules refactoring, and step-by-step migration guide, please refer to:
+- **[apps/mobile-inspection/README.md](./apps/mobile-inspection/README.md)** — Mobile app deep-dive.
+- **[apps/web-dashboard/README.md](./apps/web-dashboard/README.md)** — Dashboard deep-dive.

@@ -1,10 +1,22 @@
-*.iml
-.gradle
-/local.properties
-/.idea/
+# Dependency directories
+node_modules/
+
+# Production builds
+dist/
+out/
+
+# Caches and logs
+.cache/
+*.log
+
+# Environment files
+.env
+.env.*.local
+.env.local
+
+# IDE configurations
+.idea/
+.vscode/
+
+# OS-specific files
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
