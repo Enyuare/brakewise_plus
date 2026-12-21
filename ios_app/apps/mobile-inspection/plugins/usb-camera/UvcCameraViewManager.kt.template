@@ -1,0 +1,48 @@
+package __PACKAGE_NAME__.uvccamera
+
+import com.facebook.react.common.MapBuilder
+import com.facebook.react.uimanager.SimpleViewManager
+import com.facebook.react.uimanager.ThemedReactContext
+import com.facebook.react.uimanager.annotations.ReactProp
+
+class UvcCameraViewManager : SimpleViewManager<UvcCameraView>() {
+
+    companion object {
+        const val REACT_CLASS = "UvcCameraView"
+        var currentView: UvcCameraView? = null
+    }
+
+    override fun getName(): String = REACT_CLASS
+
+    override fun createViewInstance(reactContext: ThemedReactContext): UvcCameraView {
+        val view = UvcCameraView(reactContext)
+        currentView = view
+        return view
+    }
+
+    override fun getExportedCustomDirectEventTypeConstants(): MutableMap<String, Any>? {
+        return MapBuilder.of(
+            "onCameraReady",
+            MapBuilder.of("registrationName", "onCameraReady"),
+            "onCameraError",
+            MapBuilder.of("registrationName", "onCameraError")
+        )
+    }
+
+    @ReactProp(name = "deviceId", defaultInt = -1)
+    fun setDeviceId(view: UvcCameraView, deviceId: Int) {
+        if (deviceId >= 0) {
+            view.setDeviceId(deviceId)
+        } else {
+            view.autoConnect()
+        }
+    }
+
+    override fun onDropViewInstance(view: UvcCameraView) {
+        view.closeCamera()
+        if (currentView == view) {
+            currentView = null
+        }
+        super.onDropViewInstance(view)
+    }
+}

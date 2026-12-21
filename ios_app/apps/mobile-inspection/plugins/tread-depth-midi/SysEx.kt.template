@@ -1,0 +1,152 @@
+package __PACKAGE_NAME__.treaddepth
+
+/**
+ * SysEx framing and the two encodings the tool's storage protocol rides on.
+ *
+ * Firmware `bcdDevice >= 0x0200` exposes its on-board flash over MIDI System
+ * Exclusive messages rather than Control Change, because a CC carries seven
+ * bits per message and a calibration blob is a couple of kilobytes. See
+ * `APP_INTERFACE_HANDOFF.md` in the firmware repo for the contract; the
+ * reference implementation every function here mirrors is `sysex_pack` /
+ * `sysex_unpack` / `sysex_int_to_septets` in that repo's
+ * `tools/midi_monitor.py`.
+ *
+ * The one rule that shapes everything below: **every byte between `F0` and
+ * `F7` must be <= 0x7F.** A byte with bit 7 set is a MIDI status byte and
+ * terminates the message. That is why integers travel as septets and why
+ * arbitrary binary has to be packed rather than sent raw — and it is why the
+ * firmware's response IDs are not the ones the original spec named (see
+ * [ToolStorage]).
+ *
+ * Pure Kotlin, no Android dependencies, so it is testable on the host JVM.
+ */
+object SysEx {
+
+    const val START: Byte = 0xF0.toByte()
+    const val END: Byte = 0xF7.toByte()
+
+    /** MIDI manufacturer ID reserved for private / non-commercial use. */
+    const val MANUFACTURER_ID = 0x7D
+
+    /** This product's sub-ID, so we do not collide with anything else on 7D. */
+    const val PRODUCT_ID = 0x42
+
+    /** Bytes of framing a message carries: `F0 7D 42 <cmd>` plus `F7`. */
+    const val FRAMING_BYTES = 5
+
+    /**
+     * Encodes [value] as [count] little-endian septets, least significant
+     * first.
+     *
+     * The protocol's `u14`, `u21` and `u32` are 2, 3 and 5 septets. A `u32`
+     * spans 35 bits, so the top three bits of the last septet are always zero.
+     */
+    fun septets(value: Int, count: Int): ByteArray =
+        ByteArray(count) { i -> ((value ushr (7 * i)) and 0x7F).toByte() }
+
+    /**
+     * Decodes little-endian septets back to an Int.
+     *
+     * Bit 7 of each byte is masked off rather than rejected: a caller that got
+     * here already has a well-formed SysEx body, where such a byte cannot
+     * occur.
+     */
+    fun septetsToInt(data: ByteArray, offset: Int = 0, count: Int = data.size - offset): Int {
+        var value = 0
+        for (i in 0 until count) {
+            value = value or ((data[offset + i].toInt() and 0x7F) shl (7 * i))
+        }
+        return value
+    }
+
+    /**
+     * Packs arbitrary bytes 7->8: for each group of up to seven bytes, one
+     * prefix byte holding their high bits, then the seven low septets.
+     *
+     * Prefix bit `i` is the MSB of the `i`-th byte that follows it, and the
+     * prefix comes first. A final partial group emits only as many septets as
+     * it has bytes, so the result is [packedSize] long.
+     */
+    fun pack(data: ByteArray): ByteArray {
+        val out = ByteArray(packedSize(data.size))
+        var read = 0
+        var write = 0
+        while (read < data.size) {
+            val groupSize = minOf(7, data.size - read)
+            var prefix = 0
+            for (k in 0 until groupSize) {
+                if (data[read + k].toInt() and 0x80 != 0) prefix = prefix or (1 shl k)
+            }
+            out[write++] = prefix.toByte()
+            for (k in 0 until groupSize) {
+                out[write++] = (data[read + k].toInt() and 0x7F).toByte()
+            }
+            read += groupSize
+        }
+        return out
+    }
+
+    /**
+     * Reverses [pack], or returns null if [data] is not valid packed output.
+     *
+     * Null means the message is malformed — a byte with bit 7 set (impossible
+     * inside a SysEx body), or a prefix byte with no group after it. Callers
+     * treat that as a protocol error rather than trying to salvage a prefix.
+     */
+    fun unpack(data: ByteArray, offset: Int = 0, count: Int = data.size - offset): ByteArray? {
+        val out = ArrayList<Byte>(count)
+        var i = offset
+        val end = offset + count
+        while (i < end) {
+            val prefix = data[i].toInt() and 0xFF
+            if (prefix and 0x80 != 0) return null
+            i++
+            val groupSize = minOf(7, end - i)
+            if (groupSize == 0) return null
+            for (k in 0 until groupSize) {
+                val septet = data[i + k].toInt() and 0xFF
+                if (septet and 0x80 != 0) return null
+                out.add((septet or (((prefix shr k) and 1) shl 7)).toByte())
+            }
+            i += groupSize
+        }
+        return out.toByteArray()
+    }
+
+    /** Wire size of [byteCount] bytes once packed: one prefix per seven. */
+    fun packedSize(byteCount: Int): Int = byteCount + (byteCount + 6) / 7
+
+    /** Builds `F0 7D 42 <command> <body...> F7`. */
+    fun frame(command: Int, body: ByteArray = ByteArray(0)): ByteArray {
+        val out = ByteArray(FRAMING_BYTES + body.size)
+        out[0] = START
+        out[1] = MANUFACTURER_ID.toByte()
+        out[2] = PRODUCT_ID.toByte()
+        out[3] = (command and 0x7F).toByte()
+        body.copyInto(out, 4)
+        out[out.size - 1] = END
+        return out
+    }
+
+    /**
+     * True when [message] is a complete SysEx addressed to this product.
+     *
+     * A SysEx from some other manufacturer is not an error — other MIDI gear
+     * can share the bus — so callers ignore those silently rather than logging
+     * them as unexpected traffic.
+     */
+    fun isOurs(message: ByteArray): Boolean =
+        message.size >= FRAMING_BYTES &&
+            message.first() == START &&
+            message.last() == END &&
+            (message[1].toInt() and 0xFF) == MANUFACTURER_ID &&
+            (message[2].toInt() and 0xFF) == PRODUCT_ID
+
+    /** Command/response ID of [message]; call only when [isOurs] is true. */
+    fun commandOf(message: ByteArray): Int = message[3].toInt() and 0x7F
+
+    /** Body between the command byte and `F7`; call only when [isOurs]. */
+    fun bodyOf(message: ByteArray): ByteArray =
+        message.copyOfRange(4, message.size - 1)
+}
+

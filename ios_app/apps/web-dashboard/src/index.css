@@ -1,0 +1,2095 @@
+:root {
+  --green: #4CAF50;
+  --yellow: #FFC107;
+  --red: #F44336;
+  --bg-color: #f0f2f5;
+  --card-bg: #ffffff;
+  --text-color: #1a1a1a;
+  --header-bg: #1A1A2E; /* matches the mobile app's nav bar */
+  --plate-bg: #e9ecef;
+  /* Shared content column: every block lines up on the same side gutter */
+  --page-max: 1300px;
+  --page-gutter: 20px;
+}
+
+body {
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-color);
+  color: var(--text-color);
+  margin: 0;
+  padding: 0;
+}
+
+header {
+  background-color: var(--header-bg);
+  color: white;
+  /* Align the logos with the content column below */
+  padding: 8px max(var(--page-gutter), calc((100% - var(--page-max)) / 2 + var(--page-gutter)));
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 20px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  margin-bottom: 24px;
+}
+
+.logo-container {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+}
+
+.brand-banner {
+  height: 40px;
+  width: auto;
+  max-width: min(260px, 60vw);
+  object-fit: contain;
+}
+
+.shop-logo {
+  height: 32px;
+  width: auto;
+  max-width: 140px;
+  object-fit: contain;
+  margin-left: auto;
+}
+
+.truncation-notice {
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--page-gutter));
+  max-width: calc(var(--page-max) - 2 * var(--page-gutter));
+  margin: 0 auto 16px;
+  padding: 10px 16px;
+  background: #fff8e1;
+  border-left: 4px solid #FFC107;
+  color: #5a4a00;
+  font-size: 0.9rem;
+}
+
+.dashboard {
+  box-sizing: border-box;
+  max-width: var(--page-max);
+  margin: 0 auto;
+  padding: 0 var(--page-gutter) 60px;
+}
+
+.brake-summary {
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+  position: relative;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.08);
+  transition: transform 0.2s ease;
+  box-sizing: border-box;
+}
+
+.brake-summary:hover {
+  transform: translateY(-2px);
+}
+
+.wheel-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: pointer;
+}
+
+.tread-tire-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Modal */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.modal-content {
+  background: var(--card-bg);
+  border-radius: 16px;
+  overflow: hidden;
+  max-width: 1120px;
+  width: 90%;
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.4);
+  position: relative;
+}
+
+.notes-modal {
+  max-width: 720px;
+  max-height: min(820px, 90vh);
+  overflow: auto;
+}
+
+.notes-modal-header {
+  padding: 22px 60px 18px 24px;
+  border-bottom: 1px solid #e4e7ea;
+}
+
+.notes-modal-header h2 {
+  margin: 0;
+  font-size: 1.3rem;
+}
+
+.notes-modal-body {
+  padding: 22px 24px 26px;
+}
+
+.notes-modal h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.inspection-note-card,
+.customer-note-card {
+  border: 1px solid #dfe3e7;
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fff;
+}
+
+.inspection-note-card {
+  border-left: 4px solid #627d98;
+  background: #f7f9fb;
+  margin-bottom: 22px;
+}
+
+.inspection-note-card p {
+  margin: 10px 0 0;
+}
+
+.note-heading-row,
+.note-footer,
+.note-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.read-only-label {
+  border-radius: 999px;
+  background: #e4eaf0;
+  color: #52606d;
+  padding: 3px 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.note-source-label {
+  display: inline-block;
+  margin-bottom: 6px;
+}
+
+.note-photos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.note-photo {
+  display: block;
+  width: 160px;
+  height: 120px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid #e4eaf0;
+  background: #f5f7fa;
+}
+
+.customer-notes-section > h3 {
+  margin-bottom: 10px;
+}
+
+.customer-note-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.note-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.note-footer {
+  margin-top: 12px;
+  color: #7f8c8d;
+  font-size: 0.76rem;
+}
+
+.note-edit-button {
+  border: 0;
+  background: none;
+  color: #345b7e;
+  padding: 3px 0;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.notes-empty {
+  margin: 0;
+  border: 1px dashed #ccd2d8;
+  border-radius: 8px;
+  padding: 14px;
+  color: #68737d;
+  text-align: center;
+}
+
+.add-note-form {
+  margin-top: 22px;
+}
+
+.add-note-form label {
+  display: block;
+  margin-bottom: 8px;
+  font-weight: 700;
+}
+
+.add-note-form textarea,
+.customer-note-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  border: 1px solid #bbc4cc;
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: var(--text-color);
+  font: inherit;
+  line-height: 1.45;
+}
+
+.add-note-form textarea:focus,
+.customer-note-card textarea:focus {
+  outline: 2px solid rgba(52, 91, 126, 0.22);
+  border-color: #345b7e;
+}
+
+.note-actions {
+  justify-content: flex-end;
+  margin-top: 9px;
+}
+
+.note-character-count {
+  margin-right: auto;
+  color: #7f8c8d;
+  font-size: 0.75rem;
+}
+
+.note-button {
+  border: 0;
+  border-radius: 7px;
+  padding: 7px 14px;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.note-button.primary {
+  background: var(--header-bg);
+  color: #fff;
+}
+
+.note-button.secondary {
+  background: #e9ecef;
+  color: #2f3b45;
+}
+
+.note-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.notes-error {
+  margin: 14px 0 0;
+  color: #b42318;
+  font-size: 0.85rem;
+}
+
+.pad-measurements-section {
+  margin-top: 24px;
+  padding-top: 22px;
+  border-top: 1px solid #dfe3e7;
+}
+
+.pad-measurements-heading {
+  margin-bottom: 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.pad-measurements-heading p {
+  margin: 5px 0 0;
+  color: #68737d;
+  font-size: 0.82rem;
+}
+
+.measurement-unit-label {
+  border-radius: 999px;
+  background: #e9eef2;
+  color: #52606d;
+  padding: 4px 9px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.pad-measurements-grid {
+  overflow: hidden;
+  border: 1px solid #dfe3e7;
+  border-radius: 10px;
+}
+
+.pad-measurement-grid-header,
+.pad-measurement-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.25fr) repeat(2, minmax(120px, 1fr));
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.pad-measurement-grid-header {
+  background: #f1f4f6;
+  color: #65737d;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pad-measurement-row + .pad-measurement-row {
+  border-top: 1px solid #e7eaed;
+}
+
+.pad-measurement-row > strong {
+  color: #33434f;
+  font-size: 0.84rem;
+}
+
+.pad-measurement-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pad-measurement-input-wrap input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid #bbc4cc;
+  border-radius: 7px;
+  padding: 7px 8px;
+  color: var(--text-color);
+  font: inherit;
+}
+
+.pad-measurement-input-wrap input:focus {
+  outline: 2px solid rgba(52, 91, 126, 0.22);
+  border-color: #345b7e;
+}
+
+.pad-measurement-input-wrap span {
+  color: #77848d;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.measurement-mobile-label {
+  display: none;
+}
+
+.pad-measurement-actions {
+  min-height: 34px;
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.measurement-message {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.measurement-message.error {
+  color: #b42318;
+}
+
+.measurement-message.success {
+  color: #237a3b;
+  font-weight: 700;
+}
+
+@media (max-width: 560px) {
+  .pad-measurement-grid-header {
+    display: none;
+  }
+
+  .pad-measurement-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pad-measurement-row > strong {
+    grid-column: 1 / -1;
+  }
+
+  .measurement-mobile-label {
+    display: block;
+    margin-bottom: 4px;
+    color: #65737d;
+    font-size: 0.68rem;
+    font-weight: 800;
+    text-transform: uppercase;
+  }
+
+  .pad-measurement-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .pad-measurement-actions button {
+    align-self: flex-end;
+  }
+}
+
+.modal-close {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  background: rgba(0, 0, 0, 0.5);
+  color: white;
+  border: none;
+  border-radius: 50%;
+  width: 32px;
+  height: 32px;
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-close:hover {
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.wheel-image-wrapper {
+  position: relative;
+}
+
+.wheel-status-overlay {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.modal-image {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.wheel-status-badge.modal-badge {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  right: auto;
+  width: fit-content;
+  font-size: 20px;
+  padding: 8px 20px;
+}
+
+.modal-loading {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #5f5a5a;
+  font-size: 0.95rem;
+}
+
+.modal-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(0, 0, 0, 0.15);
+  border-top-color: #5f5a5a;
+  border-radius: 50%;
+  animation: modal-spin 0.8s linear infinite;
+}
+
+@keyframes modal-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wheel-status-badge {
+  position: static;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  max-width: calc(100% - 8px);
+  padding: 3px 9px;
+  border-radius: 5px;
+  font-weight: 800;
+  color: white;
+  font-size: 0.72rem;
+  line-height: 1rem;
+  box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
+}
+
+/* Pill Colors (customer-config-aware wheel/axle badges) */
+.pill-green {
+  background-color: #4CAF50;
+  color: white;
+}
+
+.pill-yellow {
+  background-color: #FFC107;
+  color: white;
+}
+
+.pill-red {
+  background-color: #F44336;
+  color: white;
+}
+
+.pill-gray {
+  background-color: #808080;
+  color: white;
+}
+
+.border-green {
+  border-color: #4CAF50;
+}
+
+.border-yellow {
+  border-color: #FFC107;
+}
+
+.border-red {
+  border-color: #F44336;
+}
+
+.border-gray {
+  border-color: #808080;
+}
+
+/* DatePicker */
+.react-datepicker-popper {
+  z-index: 9999 !important;
+}
+
+.react-datepicker {
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  border: 1px solid #ddd;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  background: #fff;
+  color: #1a1a1a;
+  overflow: hidden;
+}
+
+.react-datepicker__month-container {
+  background: #fff;
+}
+
+.react-datepicker__header {
+  background: #fff;
+  border-bottom: 1px solid #eee;
+  padding: 0;
+}
+
+.react-datepicker__day {
+  color: #1a1a1a;
+  border-radius: 6px;
+}
+
+.react-datepicker__day:hover {
+  background: #e9ecef;
+}
+
+.react-datepicker__day--selected {
+  background: var(--header-bg) !important;
+  color: #fff !important;
+}
+
+.react-datepicker__day--today {
+  font-weight: 800;
+}
+
+.react-datepicker__day--outside-month {
+  color: #aaa;
+}
+
+.react-datepicker__day-name {
+  color: #555;
+  font-weight: 600;
+}
+
+.react-datepicker__today-button {
+  background: #fff;
+  border-top: 1px solid #eee;
+  color: var(--header-bg);
+  font-weight: 700;
+  padding: 8px;
+  cursor: pointer;
+}
+
+.react-datepicker__today-button:hover {
+  background: #f0f2f5;
+}
+
+.react-datepicker__input-container input {
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  color: var(--text-color);
+  padding: 8px 14px;
+  font-size: 0.9rem;
+  cursor: pointer;
+  width: 150px;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+  font-family: inherit;
+}
+
+.react-datepicker__input-container input:focus {
+  outline: none;
+  border-color: #aaa;
+}
+
+.datepicker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 8px;
+  gap: 8px;
+}
+
+.datepicker-header-label {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: #1a1a1a;
+  white-space: nowrap;
+}
+
+.datepicker-nav-btn {
+  background: none;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  font-size: 1.1rem;
+  cursor: pointer;
+  color: #1a1a1a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  padding: 0;
+}
+
+.datepicker-nav-btn:hover {
+  background: #f0f2f5;
+}
+
+.filter-bar {
+  max-width: var(--page-max);
+  margin: 0 auto 12px;
+  padding: 0 var(--page-gutter);
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.filter-search {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 12px 16px;
+  border: 1px solid #E2E8F0;
+  border-radius: 16px;
+  font-size: 16px;
+  font-family: inherit;
+  background: #fff;
+  color: #1E293B;
+}
+
+.filter-search:focus {
+  outline: none;
+  border-color: #aaa;
+}
+
+.filter-apply-btn {
+  background: #00AEEF;
+  color: #fff;
+  border: none;
+  border-radius: 16px;
+  padding: 0 28px;
+  min-height: 46px;
+  font-size: 16px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.filter-apply-btn:hover {
+  background: #0090C4;
+}
+
+/* Brake inspection result: geometry and colors come from @brakewise/shared
+   layoutBrakeResult / layoutBrakeResultViewer in design units; --u (set
+   inline) is the size of one unit. */
+.brake-result {
+  position: relative;
+  width: 100%;
+  min-height: 160px;
+  overflow: hidden;
+  user-select: none;
+  cursor: zoom-in;
+}
+
+.brake-result:focus-visible {
+  outline: 3px solid #6fb3ff;
+  outline-offset: 4px;
+}
+
+.brake-result,
+.brake-result-viewer {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+.brake-result-region {
+  position: absolute;
+  overflow: hidden;
+}
+
+.brake-result-frame {
+  position: absolute;
+  overflow: hidden;
+  border-radius: 16px;
+}
+
+.brake-result-region img,
+.brake-result-frame img {
+  pointer-events: none;
+  -webkit-user-drag: none;
+  position: absolute;
+  display: block;
+  max-width: none;
+}
+
+.brake-result-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.brake-result-bubble {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  font-weight: 800;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.brake-result-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.brake-result-caret {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+  transform: rotate(45deg);
+}
+
+.brake-result-details {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Full-window viewer */
+.brake-result-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  user-select: none;
+}
+
+.brake-result-viewer.zoomed .brake-result-region {
+  cursor: grab;
+  touch-action: none;
+}
+
+.brake-result-viewer.zoomed .brake-result-region:active {
+  cursor: grabbing;
+}
+
+
+.brake-result-viewer-controls {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  gap: 6px;
+}
+
+.brake-result-viewer-note {
+  align-self: center;
+  padding: 8px 14px;
+  border-radius: 20px;
+  background: rgba(17, 17, 17, 0.7);
+  color: #ffffff;
+  font-size: 13px;
+}
+
+.brake-result-viewer-controls button {
+  min-width: 40px;
+  height: 40px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 20px;
+  background: rgba(17, 17, 17, 0.7);
+  color: #ffffff;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.brake-result-viewer-controls button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+
+/* ------------------------------------------------------------------------
+   Dashboard cards (designs 6 & 7). Status colors come from the tokens on
+   .dashboard so .pill-* / .border-* / .group-* stay the single color mapping.
+   ------------------------------------------------------------------------ */
+
+body:has(.dashboard) {
+  background-color: #DDE1E6;
+}
+
+/* From / To date fields in the filter bar */
+.date-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px 0 16px;
+  min-height: 46px;
+  background: #fff;
+  border: 1px solid #E2E8F0;
+  border-radius: 16px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #64748B;
+}
+
+.date-field .react-datepicker__input-container input {
+  width: 112px;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  color: #1E293B;
+  font-size: 16px;
+  text-align: left;
+}
+
+/* Dashboard color tokens (style option C): pastel status colors, matching
+   the shared drawn status colors (BRAKE_RESULT_COLORS) and the mobile app.
+   Result groups take the status color with white text and pill borders. */
+.dashboard {
+  /* Brake / tire thumbnail size; sections and View Report size from it */
+  --thumb-size: 66px;
+  --status-green: #3BCC42;
+  --status-yellow: #FFCC2B;
+  --status-red: #F75151;
+  --status-gray: #90A4AE;
+  --pill-border-width: 1.5px;
+  --pill-green-bg: var(--status-green);
+  --pill-yellow-bg: var(--status-yellow);
+  --pill-red-bg: var(--status-red);
+  --pill-gray-bg: var(--status-gray);
+  --pill-green-fg: #fff;
+  --pill-yellow-fg: #fff;
+  --pill-red-fg: #fff;
+  --pill-gray-fg: #fff;
+  --pill-green-border: rgba(255, 255, 255, 0.9);
+  --pill-yellow-border: rgba(255, 255, 255, 0.9);
+  --pill-red-border: rgba(255, 255, 255, 0.9);
+  --pill-gray-border: rgba(255, 255, 255, 0.9);
+  --accent-green: var(--status-green);
+  --accent-yellow: var(--status-yellow);
+  --accent-red: var(--status-red);
+  --accent-gray: var(--status-gray);
+  --group-green-bg: var(--status-green);
+  --group-yellow-bg: var(--status-yellow);
+  --group-red-bg: var(--status-red);
+  --group-gray-bg: var(--status-gray);
+  --group-green-border: var(--status-green);
+  --group-yellow-border: var(--status-yellow);
+  --group-red-border: var(--status-red);
+  --group-gray-border: var(--status-gray);
+  --group-fg: #fff;
+}
+
+.dashboard .pill-green { background: var(--pill-green-bg); color: var(--pill-green-fg); box-shadow: inset 0 0 0 var(--pill-border-width) var(--pill-green-border); }
+.dashboard .pill-yellow { background: var(--pill-yellow-bg); color: var(--pill-yellow-fg); box-shadow: inset 0 0 0 var(--pill-border-width) var(--pill-yellow-border); }
+.dashboard .pill-red { background: var(--pill-red-bg); color: var(--pill-red-fg); box-shadow: inset 0 0 0 var(--pill-border-width) var(--pill-red-border); }
+.dashboard .pill-gray { background: var(--pill-gray-bg); color: var(--pill-gray-fg); box-shadow: inset 0 0 0 var(--pill-border-width) var(--pill-gray-border); }
+.dashboard .border-green { border-color: var(--accent-green); }
+.dashboard .border-yellow { border-color: var(--accent-yellow); }
+.dashboard .border-red { border-color: var(--accent-red); }
+.dashboard .border-gray { border-color: var(--accent-gray); }
+.dashboard .group-green { background: var(--group-green-bg); border-color: var(--group-green-border); }
+.dashboard .group-yellow { background: var(--group-yellow-bg); border-color: var(--group-yellow-border); }
+.dashboard .group-red { background: var(--group-red-bg); border-color: var(--group-red-border); }
+.dashboard .group-gray { background: var(--group-gray-bg); border-color: var(--group-gray-border); }
+
+/* Card */
+.inspection-card {
+  display: grid;
+  /* Room for two result groups (Brakes + Tires), each a 76px heading plus
+     four 66px thumbnails; fixed so every card lines up the same whether or
+     not it has tire data */
+  --card-results-width: 768px;
+  /* Same columns collapsed and expanded, so the result groups never move */
+  grid-template-columns: 32px minmax(280px, 1fr) auto var(--card-results-width);
+  align-items: start;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 8px 8px 8px 12px;
+  background: #fff;
+  border: 1px solid #E2E8F0;
+  border-radius: 16px;
+  color: #1E293B;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  cursor: pointer;
+}
+
+.inspection-card.expanded {
+  /* Row 1 sizes to the title/report tile; the expanded details fill row 2 */
+  grid-template-rows: auto 1fr;
+  cursor: default;
+}
+
+.card-chevron {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.card-info {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.card-report-link {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.card-results {
+  grid-column: 4;
+  grid-row: 1;
+}
+
+.inspection-card.expanded .card-results {
+  grid-row: 1 / span 2;
+}
+
+.card-chevron {
+  width: 32px;
+  height: 32px;
+  margin-top: 4px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #64748B;
+  cursor: pointer;
+}
+
+.card-chevron svg {
+  transition: transform 0.15s ease;
+}
+
+.inspection-card.expanded .card-chevron svg {
+  transform: rotate(90deg);
+}
+
+.card-chevron:hover {
+  background: #F1F5F9;
+}
+
+.card-info {
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.card-title {
+  font-size: 18px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.card-subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+  font-size: 14px;
+  color: #64748B;
+}
+
+.card-date {
+  font-size: 14px;
+  color: #64748B;
+}
+
+.card-report-link {
+  width: 74px;
+  /* Same height as a Brakes / Tires section: thumbnail + 6px padding and
+     1px border on each side */
+  height: calc(var(--thumb-size) + 14px);
+  box-sizing: border-box;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: #DDE1E6;
+  color: #0090C4;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  text-decoration: none;
+}
+
+.card-report-link:hover {
+  background: #CFD5DC;
+}
+
+.card-results {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  /* Room for the detail panel's caret */
+  gap: 12px;
+}
+
+.card-groups {
+  /* Fixed slots: Brakes on the left, Tires on the right (empty when absent) */
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 8px;
+}
+
+.result-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid;
+  border-radius: 12px;
+  color: var(--group-fg);
+  font: inherit;
+  text-align: left;
+}
+
+button.result-group,
+.result-group.brakes {
+  cursor: pointer;
+}
+
+/* Brakes heading: a plain button so the section is reachable by keyboard */
+.group-heading-button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+
+.group-heading {
+  width: 76px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.group-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.group-pill {
+  min-height: 28px;
+  padding: 0 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 800;
+  text-align: center;
+}
+
+.result-thumbs {
+  display: flex;
+  gap: 6px;
+}
+
+.result-thumb {
+  position: relative;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  box-sizing: border-box;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 3px solid #fff;
+  border-radius: 10px;
+  background: #2A2626;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+  cursor: pointer;
+}
+
+.result-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.result-thumb.tire {
+  /* Tire sits on the bottom edge, cut off there, as in the design */
+  align-items: flex-end;
+  background: #fff;
+  cursor: inherit;
+}
+
+.result-thumb.tire svg {
+  height: 80%;
+  width: auto;
+}
+
+.result-thumb.empty {
+  background: #F8FAFC;
+  border: 2px dashed #CBD5E1;
+  box-shadow: none;
+}
+
+.thumb-empty-label {
+  color: #94A3B8;
+  font-weight: 700;
+}
+
+/* A brake with no photo that the technician reported an issue for */
+.result-thumb.empty.issue {
+  border-style: solid;
+  color: #64748B;
+}
+
+/* Brake status: small dot centered at the bottom of the photo */
+.result-thumb .thumb-status-dot {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  transform: translateX(-50%);
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+
+
+/* Expanded: vehicle details */
+.card-expanded-info {
+  /* Under the vehicle header and the View Report tile; the grid's column
+     gap separates it from the results, as it does View Report */
+  grid-column: 2 / 4;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  cursor: auto;
+}
+
+.card-section-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.field-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.field-box {
+  min-height: 50px;
+  box-sizing: border-box;
+  padding: 6px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  background: #F1F5F9;
+  border: 1px solid #CBD5E1;
+  border-radius: 12px;
+}
+
+.field-box.wide {
+  grid-column: 1 / -1;
+}
+
+.field-box dt {
+  font-size: 12px;
+  color: #94A3B8;
+}
+
+.field-box dd {
+  margin: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.pad-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pad-field-wheel {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #F1F5F9;
+  border: 1px solid #CBD5E1;
+  border-radius: 12px;
+}
+
+.pad-field-wheel-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748B;
+  overflow-wrap: anywhere;
+}
+
+.pad-field-pair {
+  display: flex;
+  gap: 4px;
+}
+
+.pad-field {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748B;
+}
+
+.pad-field input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 6px;
+  border: 1px solid #CBD5E1;
+  border-radius: 8px;
+  background: #fff;
+  color: #1E293B;
+  font: inherit;
+  font-size: 14px;
+  text-transform: none;
+}
+
+.pad-field input:focus {
+  outline: 2px solid #00AEEF;
+  outline-offset: 0;
+}
+
+.notes-summary {
+  width: 100%;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #fff;
+  border: 1px solid #CBD5E1;
+  border-radius: 12px;
+  color: #1E293B;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.notes-summary:hover {
+  background: #F8FAFC;
+}
+
+.notes-summary-photos {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.notes-summary-photos img {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+
+.notes-summary-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 14px;
+}
+
+.notes-summary-latest {
+  font-size: 13px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.notes-summary-date {
+  font-size: 11px;
+  color: #64748B;
+}
+
+/* Expanded: result panel under the groups */
+.detail-panel {
+  /* Size to the groups above rather than widening the results column */
+  contain: inline-size;
+  padding: 8px;
+  border: 4px solid;
+  border-radius: 12px;
+  cursor: auto;
+}
+
+.dashboard .detail-panel {
+  background: #DDE1E6;
+}
+
+/* Arrow from the selected brake photo or Tires group down to this panel */
+.detail-panel {
+  position: relative;
+}
+
+.detail-caret {
+  position: absolute;
+  /* Fills the 12px gap above the panel's 4px border: flush with the
+     section above and the panel below */
+  top: -16px;
+  width: 20px;
+  height: 12px;
+  transform: translateX(-50%);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  pointer-events: none;
+}
+
+.detail-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #1E293B;
+}
+
+.detail-empty {
+  margin: 0;
+  padding: 24px;
+  text-align: center;
+  color: #64748B;
+}
+
+/* A brake without a photo that the technician reported an issue for, in
+   place of "was not inspected" */
+.wheel-issue-detail p {
+  margin: 0;
+}
+
+.wheel-issue-detail .issue-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: #334155;
+}
+
+.wheel-issue-detail .issue-reason {
+  margin-top: 8px;
+  color: #334155;
+}
+
+.wheel-issue-detail .issue-notes {
+  margin-top: 4px;
+  white-space: pre-wrap;
+}
+
+/* A reported issue's bubble (the tooltip of the flag over a brake photo): the
+   brake result bubble's shape (white, status border, bold title, squarer
+   pill), in the gray status color */
+.issue-bubble {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: fit-content;
+  min-width: 180px;
+  max-width: 100%;
+  padding: 8px 12px 10px;
+  border: 3px solid var(--status-gray, #90A4AE);
+  border-radius: 10px;
+  background: #fff;
+  color: #111111;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  text-align: center;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.22);
+}
+
+.issue-bubble-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.15;
+}
+
+.issue-bubble-title .issue-flag {
+  width: 16px;
+  height: 16px;
+  color: var(--status-gray, #90A4AE);
+}
+
+.issue-bubble-reason {
+  padding: 4px 10px 3px;
+  border-radius: 4px;
+  background: var(--status-gray, #90A4AE);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.issue-bubble-notes {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #374151;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+/* Flag on the top-right corner of a selected brake's photo (the stage has
+   12px side padding); its tooltip opens below it, right-aligned */
+.issue-flag-marker {
+  position: absolute;
+  top: 10px;
+  right: 22px;
+  z-index: 3;
+}
+
+.issue-flag-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #fff;
+  color: #475569;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  cursor: help;
+}
+
+.issue-flag-button:focus-visible {
+  outline: 3px solid #6fb3ff;
+  outline-offset: 2px;
+}
+
+.issue-flag-button .issue-flag {
+  width: 19px;
+  height: 19px;
+}
+
+/* The padding bridges the gap to the flag, so the pointer can move onto the
+   tooltip without closing it */
+.issue-tooltip {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  padding-top: 6px;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 48px));
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 120ms ease, visibility 120ms;
+}
+
+.issue-flag-marker:hover .issue-tooltip,
+.issue-flag-marker:focus-within .issue-tooltip {
+  visibility: visible;
+  opacity: 1;
+}
+
+/* Flag in the corner of a four-brake summary tile whose photo the technician
+   reported an issue for (row thumbnails show only the status dot) */
+.issue-flag-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: #fff;
+  color: #475569;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.issue-flag-badge .issue-flag {
+  width: 15px;
+  height: 15px;
+}
+
+.brake-detail {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.brake-detail-column {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.brake-detail-stage-wrap {
+  position: relative;
+}
+
+.brake-detail-stage {
+  position: relative;
+  box-sizing: border-box;
+  min-height: 240px;
+  /* No top padding: the photo lines up with the Pad Wear diagram */
+  padding: 0 12px 12px;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+/* Rounded like the result's photo frame (.brake-result-frame) */
+.brake-detail-stage .modal-image {
+  height: auto;
+  border-radius: 16px;
+}
+
+/* The recorded result's badge over a photo nothing was read from; clicks
+   pass through to the photo, which opens the full-window viewer */
+.brake-detail-stage .wheel-status-badge {
+  pointer-events: none;
+}
+
+/* Original photo while an older photo is re-analyzed, or when it can't be */
+.brake-detail-photo {
+  position: relative;
+}
+
+.brake-detail-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(221, 225, 230, 0.75);
+}
+
+.brake-detail-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  font-size: 14px;
+  color: #334155;
+}
+
+.brake-detail-error p {
+  margin: 0;
+}
+
+.brake-detail-error button {
+  padding: 6px 14px;
+  border: 1px solid #94A3B8;
+  border-radius: 8px;
+  background: #fff;
+  color: #0F172A;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Spans both columns: the photo result and the pad diagram use the same readings */
+.brake-detail-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 12px;
+  color: #475569;
+}
+
+.photo-unavailable {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 200px;
+  color: #94A3B8;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.detail-notes {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+
+.detail-notes p {
+  margin: 0;
+}
+
+.pad-diagram-box {
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #E2E8F0;
+  border-radius: 11px;
+}
+
+.pad-diagram-loading {
+  position: relative;
+  /* Same box as the diagram's viewBox, so nothing shifts when it appears */
+  aspect-ratio: 340 / 240;
+}
+
+.brake-pad-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.brake-pad-diagram-title {
+  font: 700 13px system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  fill: #1E293B;
+}
+
+.legend-box {
+  margin-top: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #fff;
+  border: 1px solid #CBD5E1;
+  border-radius: 12px;
+}
+
+.legend-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.legend-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.legend-entry {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+}
+
+.legend-band {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.legend-action {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #64748B;
+}
+
+.legend-detail {
+  font-size: 11px;
+  line-height: 14px;
+  color: #475569;
+}
+
+.tire-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* Tire guide (design 7): status header + guidance card per band */
+.tire-guide {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tire-guide-column {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tire-guide-status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+
+.tire-guide-status strong {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 800;
+}
+
+.tire-guide-status span {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.tire-guide-card {
+  flex-grow: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: #fff;
+  border: 1px solid #CBD5E1;
+  border-radius: 10px;
+  color: #1E293B;
+}
+
+.tire-guide-range {
+  font-size: 17px;
+  line-height: 21px;
+  font-weight: 800;
+}
+
+.tire-guide-summary {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 700;
+}
+
+.tire-guide-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #64748B;
+}
+
+.tire-guide-script {
+  padding: 10px;
+  border-radius: 8px;
+  background: #F1F5F9;
+  font-size: 13px;
+  line-height: 18px;
+  font-style: italic;
+}
+
+.tire-detail-wheel .detail-title {
+  font-size: 14px;
+}
+
+/* Tire detail (design 7): tile with the tire, reading card below */
+.tread-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tread-tile {
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.14);
+}
+
+.tread-tile {
+  position: relative;
+}
+
+/* "Away from car" / "Toward the car" corners, as on the mobile tread screen */
+.tread-orientation {
+  position: absolute;
+  top: 8px;
+  display: flex;
+  flex-direction: column;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #94A3B8;
+  pointer-events: none;
+}
+
+.tread-orientation.left {
+  left: 8px;
+  align-items: flex-start;
+}
+
+.tread-orientation.right {
+  right: 8px;
+  align-items: flex-end;
+  text-align: right;
+}
+
+.tread-orientation > span:first-child {
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.tread-tile .tread-tire-svg {
+  /* Leaves room above the tire for the orientation labels */
+  width: 60%;
+  height: auto;
+}
+
+/* Brake summary: photo tile in the tire tile's place */
+.brake-summary-tile {
+  position: relative; /* for the issue flag */
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border: none;
+  overflow: hidden;
+  background: #2A2626;
+  border-radius: 8px;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.14);
+}
+
+.brake-summary-tile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+button.brake-summary-tile {
+  cursor: pointer;
+}
+
+button.brake-summary-tile:hover {
+  filter: brightness(1.08);
+}
+
+.brake-summary-tile.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #F8FAFC;
+  border: 2px dashed #CBD5E1;
+  box-shadow: none;
+  color: #94A3B8;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.brake-summary-tile.empty.issue {
+  flex-direction: column;
+  gap: 6px;
+  border-style: solid;
+  color: #64748B;
+}
+
+.tread-reading {
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border: 1px solid #CBD5E1;
+  border-radius: 10px;
+  color: #1E293B;
+  text-align: center;
+}
+
+.tread-reading strong {
+  font-size: 15px;
+}
+
+.tread-reading > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #64748B;
+}
+
+.tread-reading-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+/* Below this the groups no longer fit beside the vehicle info; give them their own row */
+@media (max-width: 1260px) {
+  .inspection-card {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+  }
+
+  .inspection-card.expanded {
+    grid-template-rows: none;
+  }
+
+  .card-groups {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .card-results,
+  .inspection-card.expanded .card-results {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .card-expanded-info {
+    grid-column: 2 / -1;
+    grid-row: 3;
+  }
+}
+
+@media (max-width: 640px) {
+  :root {
+    --page-gutter: 16px;
+  }
+
+  .dashboard {
+    padding-bottom: 40px;
+  }
+
+  .dashboard {
+    --thumb-size: 54px;
+  }
+
+  .tire-detail-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .brake-detail {
+    grid-template-columns: 1fr;
+  }
+
+  .legend-grid,
+  .tire-guide {
+    grid-template-columns: 1fr;
+  }
+}

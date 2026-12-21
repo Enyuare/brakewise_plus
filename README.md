@@ -9,7 +9,7 @@ connects to a phone, tablet or computer over one USB-C cable.
 | [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.7.13): Boot (with USB update), Appli and ExtMemLoader |
 | [`mobile_inspection_app/`](mobile_inspection_app/) | BrakeWise inspection app 1.4.6 (Expo / React Native, Android and iPhone); the app is in `apps/mobile-inspection` |
 | [`android_app/`](android_app/) | Older Android tablet app (Kotlin, Jetpack Compose) |
-| [`ios_app/`](ios_app/) | Older iPhone app (SwiftUI); still uses HTTP, so it does not work with firmware 3.7.x |
+| [`ios_app/`](ios_app/) | BrakeWise inspection app 1.4.6 set up for iPhone: personal signing, BrakeWise Plus tool only for brake and note photos; see [`ios_app/IPHONE.md`](ios_app/IPHONE.md). The older SwiftUI app is in git history |
 
 Each folder has its own README with the full details.
 
@@ -121,11 +121,12 @@ The tablet needs USB host, MIDI support and USB network support for the
 tool's CDC-NCM interface. Pictures are saved to Photos under
 `Pictures/BrakeWise`.
 
-## Older iPhone app
+## iPhone app
 
-Needs a Mac with Xcode 15 or newer and XcodeGen. Follow the steps in
-[`ios_app/README.md`](ios_app/README.md). The app needs firmware 3.5.0 or
-later for the button prompt.
+The Expo inspection app 1.4.6 set up for iPhone, in `ios_app/`. Needs a Mac
+with Xcode, Node and Bun. Follow the steps in
+[`ios_app/IPHONE.md`](ios_app/IPHONE.md). The older SwiftUI iPhone app
+(HTTP, firmware 3.6.x and earlier) was removed; it is in git history.
 
 ## Status
 
@@ -134,5 +135,5 @@ later for the button prompt.
   (SN001) on Confluence.
 - The Expo inspection app 1.4.6 is tested on the Android tablet with the tool.
 - The older Kotlin app was moved to UDP but not tested on the tablet.
-- The older iPhone app still uses HTTP and has not been built or tested.
+- The iPhone build of the inspection app installs and runs on an iPhone 16; brake and note photos use only the BrakeWise Plus tool.
 - The IMU (ICM-42686-P) is on the board but not tested yet.

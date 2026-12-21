@@ -1,0 +1,762 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * One laser-spot candidate with the features that separate a real spot from a
+ * reflection, scored independently of any other candidate in the frame.
+ *
+ * Coordinates are the brightness-weighted centroid of the saturated core, in
+ * frame pixels. Pixel-valued features are raw counts at the frame's own size;
+ * the scores below are size-normalised so they compare across frame sizes.
+ */
+data class LaserBlob(
+    val u: Double,
+    val v: Double,
+    val areaPx: Int,
+    /** Pixels at or above [LaserCandidateFinder.SATURATED], the white core. */
+    val satCount: Int,
+    val bboxW: Int,
+    val bboxH: Int,
+    /** Longest bbox side over shortest: 1.0 is square, higher is a streak. */
+    val elongation: Double,
+    /** Area over bbox area: how solidly the blob fills its box. */
+    val fillRatio: Double,
+    /** Summed red excess over the core and its surrounding ring. */
+    val redEnergy: Double,
+    /** Weakest of 8 angular sectors of the surrounding ring, mean red excess. */
+    val bloomFloor: Double,
+    /** Mean red excess over the whole ring. */
+    val bloomMean: Double,
+    /** How many of the 8 ring sectors carry real red (>= [SECTOR_LIT]). */
+    val bloomSectorsLit: Int,
+    val peakRed: Int,
+    val coreScore: Double,
+    val bloomScore: Double,
+    val shapeScore: Double,
+    /**
+     * Plausibility of the blob's size for a laser spot, 1..0.
+     *
+     * A real spot's core is bounded by beam divergence and standoff: measured
+     * on this imagery they run 400-1000 reference px^2. The frame's blown-out
+     * background runs 5000-11000 — 10-25x larger — and without an upper bound
+     * its core score saturates at 0.99 and it out-scores the weaker true spot.
+     * Size is what tells them apart; brightness cannot.
+     */
+    val sizeScore: Double,
+) {
+    /**
+     * Candidate quality in 0..1 — the product of the three independent things
+     * a laser spot must have, so a candidate missing any one of them scores
+     * near zero rather than being carried by the other two.
+     *
+     * A product, not a weighted sum, precisely because these are conjunctive:
+     * the frame's blown-out background has a strong core and no bloom, and a
+     * red-lit ledge has bloom and no core. Either would pass a sum with
+     * generous weights.
+     */
+    val quality: Double get() = coreScore * bloomScore * shapeScore * sizeScore
+}
+
+/** A pair of candidates scored jointly, without reference to any depth model. */
+data class LaserBlobPair(
+    val left: LaserBlob,
+    val right: LaserBlob,
+    /** How alike the two spots look; a real pair is lit by identical emitters. */
+    val similarity: Double,
+    /** Separation inside the geometrically possible window. */
+    val plausibility: Double,
+) {
+    val du get() = right.u - left.u
+    val dv get() = right.v - left.v
+
+    /**
+     * PRIMARY depth observable: horizontal offset ordered by laser identity.
+     *
+     * [identityMinDvPx] is the vertical offset below which the upper/lower
+     * distinction carries no information, in which case du is returned
+     * unsigned. Keep it equal to what the calibration and estimator use
+     * (`LaserCalibration.IDENTITY_MIN_DV_REF_FRACTION`), or a measurement and
+     * its inversion can disagree about the sign.
+     */
+    fun signedDu(identityMinDvPx: Double): Double {
+        if (kotlin.math.abs(dv) <= identityMinDvPx) return kotlin.math.abs(du)
+        val upper = if (left.v < right.v) left else right
+        val lower = if (left.v < right.v) right else left
+        return upper.u - lower.u
+    }
+
+    /** Euclidean separation — diagnostic only now; see [DepthObservable]. */
+    val separationPx get() = hypot(du, dv)
+
+    /** Diagnostics only: equals [separationPx] x cos(roll). */
+    val horizontalPx get() = kotlin.math.abs(du)
+    val axisDeg get() = Math.toDegrees(kotlin.math.atan2(dv, du))
+
+    val score: Double get() = left.quality * right.quality * similarity * plausibility
+}
+
+/**
+ * Presents a scored blob as the [LaserSpot] the depth pipeline expects.
+ *
+ * [LaserSpot.strength] carries the blob's red energy and [LaserSpot.bloomFloor]
+ * its weakest ring sector, so existing consumers keep their meaning even though
+ * selection no longer turns on the floor.
+ */
+internal fun LaserBlob.toSpot(): LaserSpot = LaserSpot(
+    u = u,
+    v = v,
+    areaPx = areaPx,
+    peakRedScore = peakRed,
+    saturationFraction = if (areaPx == 0) 0.0 else satCount.toDouble() / areaPx,
+    strength = redEnergy,
+    bloomFloor = bloomFloor,
+)
+
+/**
+ * Finds and scores laser-spot candidates in a frame, and picks the best pair.
+ *
+ * This exists because selecting the pair by any single hard rule was rejecting
+ * frames whose two spots are plainly visible. Three rules in particular are
+ * deliberately NOT applied here:
+ *
+ *  - **No horizontal-dominance rule.** `|dv| >= |du|` is not disqualifying. The
+ *    head can be rolled to any angle, which is the whole reason depth is taken
+ *    from the roll-invariant Euclidean separation; a true pair may look
+ *    horizontal, diagonal or mostly vertical.
+ *  - **No session-wide axis.** Roll is a property of one capture, not of a
+ *    folder. Frames are scored independently, so a dataset whose pose changed
+ *    between captures is still usable. (Within a live sequence, axis continuity
+ *    is a reasonable soft prior — but that belongs to the live path, not here.)
+ *  - **No depth-model agreement.** Selecting the pair whose separation implies
+ *    a plausible depth would make the calibration circular: the pair must be
+ *    identified from appearance and geometry alone, then the separation fitted.
+ *    The only geometric filter is a very wide physically-possible window.
+ *
+ * What replaces them is a conjunctive quality score per candidate — core,
+ * bloom, shape — and a joint pair score. Bloom is a SCORE, not a gate: real
+ * spots inside a shadowed pocket measured a bloom floor of 10-22 against the
+ * old hard threshold of 25, and were refused while a red-lit ledge reflection
+ * at 31 was accepted.
+ */
+class LaserCandidateFinder(
+    /**
+     * Minimum of R, G and B for a pixel to count as core — i.e. how WHITE it
+     * is, not how bright.
+     *
+     * `max(R, G, B)` cannot serve here. A saturated red bloom has R clipped
+     * and G/B low, so it passes any max-based brightness test: at close
+     * standoff the bloom between the two spots then joins them into a single
+     * blob (measured: one blob of 5418 saturated px spanning both spots at
+     * 15 mm), and the frame reads as "spots merged" when both are plainly
+     * visible. The white core is the only part where all three channels clip,
+     * so the minimum channel isolates it and the bloom no longer bridges.
+     */
+    private val coreWhiteness: Int = 200,
+    /**
+     * Scoring weights, injectable so they can be SEARCHED against labelled
+     * datasets rather than hand-tuned frame by frame. Hand-tuning them traded
+     * correct frames between datasets: a change that fixed a mis-pair on brake
+     * pads re-broke one on the flat target. Defaults are the searched values.
+     */
+    private val coreHalf: Double = CORE_HALF,
+    private val bloomMeanHalf: Double = BLOOM_MEAN_HALF,
+    private val areaSoftMax: Double = AREA_SOFT_MAX,
+    private val minorAxisHalf: Double = MINOR_AXIS_HALF,
+    private val minPairSectorsLit: Int = MIN_PAIR_SECTORS_LIT,
+    /**
+     * Loose halo pre-filter. Its only job is to drop the blown-out background,
+     * which has no red excess at all; real discrimination is left to the
+     * scores, so this sits far below the old 12.0 acceptance level.
+     */
+    private val haloMinRedness: Double = 6.0,
+    private val referenceHeightPx: Int = 480,
+) {
+
+    /**
+     * Finds candidates, escalating the whiteness bar if the spots come back
+     * joined.
+     *
+     * [coreWhiteness] = 200 already stops the red bloom bridging two spots,
+     * which is what it was introduced for. It is not enough NEAR THE BEAM
+     * CROSSOVER: there the cores themselves come within a few pixels, and
+     * [components] links any mask pixel inside `linkRadius` (4 px at 720p),
+     * so a 1-4 px gap is closed and two spots arrive as one blob. Measured on
+     * this unit (crossover 42.0 mm), captures from 37.9 to 41.2 mm returned a
+     * single blob of ~6400-10000 px at elongation 2.2 -- about the sum of the
+     * two healthy blobs either side -- scoring 0.06-0.10 and reported as
+     * "only 1 candidate".
+     *
+     * Raising the bar shrinks each core toward its center and reopens the
+     * gap. Escalation only, and only when fewer than two candidates are
+     * credible, so a frame that already yields a usable pair is never
+     * re-masked and cannot be disturbed.
+     *
+     * Deliberately here rather than in [detect]: the calibration tooling
+     * calls this directly, and a fix that only existed on the production path
+     * would leave the audit measuring different imagery from the app.
+     */
+    fun find(argb: IntArray, width: Int, height: Int): List<LaserBlob> {
+        val first = findAt(argb, width, height, coreWhiteness)
+        if (first.count { it.quality >= MIN_PAIR_QUALITY } >= 2) return first
+        for (bar in WHITENESS_ESCALATION) {
+            if (bar <= coreWhiteness) continue
+            val retried = findAt(argb, width, height, bar)
+            if (retried.count { it.quality >= MIN_PAIR_QUALITY } >= 2) return retried
+        }
+        return first
+    }
+
+    /** One masking pass at a fixed whiteness bar. */
+    fun findAt(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        whitenessOverride: Int = coreWhiteness,
+    ): List<LaserBlob> {
+        require(argb.size >= width * height) { "pixel buffer smaller than frame" }
+        // Radii were tuned at the 640x480 reference and scale with frame
+        // HEIGHT: the sensor's 4:3 modes are a centered horizontal crop of the
+        // native 16:9 mode, so height is the faithful axis.
+        val scale = height.toDouble() / referenceHeightPx
+        val haloRadius = max(3, (8 * scale).toInt())
+        val linkRadius = max(2, (3 * scale).toInt())
+        val ringInner = 9.0 * scale
+        val ringOuter = 17.0 * scale
+        // ringInner/ringOuter above are the FLOOR for small spots; build()
+        // widens them for large ones — see there.
+        val minArea = max(8, (8 * scale * scale).toInt())
+
+        val n = width * height
+        val brightness = IntArray(n)
+        val whiteness = IntArray(n)
+        val redness = IntArray(n)
+        for (i in 0 until n) {
+            val p = argb[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            brightness[i] = max(r, max(g, b))
+            whiteness[i] = min(r, min(g, b))
+            redness[i] = (r - max(g, b)).coerceAtLeast(0)
+        }
+        val integral = SummedArea(redness, width, height)
+
+        // Whole frame, no trajectory band: a band is a calibration-derived
+        // prior and would hide exactly the frames being audited.
+        val mask = BooleanArray(n)
+        for (i in 0 until n) {
+            if (whiteness[i] < whitenessOverride) continue
+            if (integral.boxMean(i % width, i / width, haloRadius) < haloMinRedness) continue
+            mask[i] = true
+        }
+
+        return components(mask, width, height, linkRadius)
+            .filter { it.size >= minArea }
+            .map { pixels ->
+                build(pixels, width, height, brightness, whiteness, redness,
+                    ringInner, ringOuter, scale)
+            }
+            .sortedByDescending { it.quality }
+    }
+
+    /**
+     * Best pair by joint score, or null when the frame cannot offer one.
+     *
+     * [minSeparationPx] and [maxSeparationPx] are the physically possible
+     * window at the reference size, intentionally wide — they exclude a blob
+     * paired with itself and a pair spanning most of the frame, nothing more.
+     */
+    fun bestPair(
+        blobs: List<LaserBlob>,
+        frameHeightPx: Int,
+        minQuality: Double = MIN_PAIR_QUALITY,
+        minSeparationPx: Double = 20.0,
+        /**
+         * Upper bound at the 640x480 reference, taken from the FRAME rather
+         * than from the depth model.
+         *
+         * A previous value of 260 px came from reading the model's asymptote
+         * as a hard ceiling. That is only true on the far side of the beam
+         * crossover: with du = P + Q/(Z - C), as Z falls toward C the
+         * separation grows without bound. The cap therefore silently rejected
+         * every close-range pair — measured, it is exactly why 10, 15 and
+         * 20 mm produced no pair in the 2026-08-27 sweep, whose predicted
+         * separations there are 602, 405 and 282 px. On a narrower lens it
+         * would reject everything closer than about 28 mm.
+         *
+         * The honest bound is the frame: two spots cannot be further apart
+         * than the image is wide. 600 px of the 640 px reference width leaves
+         * room for both centroids to sit inside the picture.
+         */
+        maxSeparationPx: Double = 600.0,
+    ): LaserBlobPair? {
+        val scale = frameHeightPx.toDouble() / referenceHeightPx
+        val usable = blobs.filter {
+            it.quality >= minQuality && it.bloomSectorsLit >= minPairSectorsLit
+        }
+        var best: LaserBlobPair? = null
+        for (i in usable.indices) {
+            for (j in i + 1 until usable.size) {
+                val a = usable[i]
+                val b = usable[j]
+                val (l, r) = if (a.u <= b.u) a to b else b to a
+                val sep = hypot(r.u - l.u, r.v - l.v)
+                if (sep < minSeparationPx * scale || sep > maxSeparationPx * scale) continue
+                val pair = LaserBlobPair(
+                    left = l,
+                    right = r,
+                    similarity = similarity(l, r),
+                    plausibility = 1.0,
+                )
+                if (best == null || pair.score > best.score) best = pair
+            }
+        }
+        return best
+    }
+
+    /**
+     * Runs the finder and returns the result in the shape the depth pipeline
+     * consumes, so [DepthEstimator] is unchanged.
+     *
+     * This is the production entry point. It exists because a calibration is
+     * only valid for the detector that produced its measurements: these
+     * centroids come from white-core masking with a size-scaled bloom ring,
+     * and differ from [LaserSpotDetector]'s by up to ~30 px on the same frame
+     * (that detector's blob merges the core with its own bloom, dragging the
+     * centroid). Fitting against one and measuring with the other would be the
+     * same class of error as mixing up the depth observable.
+     */
+    fun detect(argb: IntArray, width: Int, height: Int): LaserDetection {
+        val blobs = find(argb, width, height)
+        val spots = blobs.map { it.toSpot() }
+        val pair = bestPair(blobs, height)
+            ?: return LaserDetection(
+                imageLeft = null,
+                imageRight = null,
+                extraBlobCount = 0,
+                confidence = 0.0,
+                frameWidthPx = width,
+                frameHeightPx = height,
+                failureReason = whyNoPair(blobs),
+                candidates = spots,
+            )
+        return LaserDetection(
+            imageLeft = pair.left.toSpot(),
+            imageRight = pair.right.toSpot(),
+            extraBlobCount = (blobs.size - 2).coerceAtLeast(0),
+            confidence = confidenceOf(pair),
+            frameWidthPx = width,
+            frameHeightPx = height,
+            failureReason = null,
+            candidates = spots,
+        )
+    }
+
+    private fun whyNoPair(blobs: List<LaserBlob>): String = when {
+        blobs.isEmpty() -> "no laser candidates in frame"
+        blobs.count { it.quality >= MIN_PAIR_QUALITY } < 2 ->
+            "only %d candidate(s) look like a laser spot (best quality %.3f)".format(
+                blobs.count { it.quality >= MIN_PAIR_QUALITY },
+                blobs.maxOf { it.quality },
+            )
+        else -> "no candidate pair within the possible separation window"
+    }
+
+    /**
+     * Maps a joint pair score onto 0..1 for [LaserDetection.confidence].
+     *
+     * Saturating rather than linear: measured pair scores on good frames run
+     * 0.02-0.13, so a linear map would report every real detection as
+     * near-zero confidence.
+     */
+    private fun confidenceOf(pair: LaserBlobPair): Double {
+        val s = pair.score
+        return (s / (s + CONFIDENCE_HALF)).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * How alike two candidates look, 0..1 — generous by design.
+     *
+     * Both spots come from identical emitters, so wildly different core sizes
+     * or bloom usually means one of them is not a laser. It stays generous
+     * because a real pair CAN differ a lot: at an angle one spot lands on
+     * brighter or nearer surface than the other.
+     */
+    private fun similarity(a: LaserBlob, b: LaserBlob): Double {
+        fun ratio(x: Double, y: Double): Double {
+            val hi = max(x, y)
+            val lo = min(x, y)
+            return if (hi <= 0.0) 1.0 else (lo / hi).coerceIn(0.0, 1.0)
+        }
+        // Bloom character only. Core SIZE was compared here too and had to go:
+        // the two spots routinely land on surfaces of very different
+        // reflectivity — dark rubber and bright machined metal — so their core
+        // sizes legitimately differ by an order of magnitude, while a specular
+        // streak beside the bright spot matches it almost exactly. Measured on
+        // the 2026-08-28 set, that handed four frames to a 4.6:1 streak
+        // (core 880 against the bright spot's 924) over the true dim partner
+        // (core 2), even though quality ranked the partner more than twice as
+        // high. Core quality is already judged per candidate; comparing it
+        // between them punished the very case the pair has to survive.
+        //
+        // Ring MEAN, not the floor: comparing floors made a true pair look
+        // dissimilar whenever one spot had a single shadowed sector.
+        val bloom = ratio(a.bloomMean, b.bloomMean)
+        // Fourth root keeps this a gentle preference, not a gate.
+        return Math.pow(bloom, 0.25)
+    }
+
+    private fun build(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        brightness: IntArray,
+        whiteness: IntArray,
+        redness: IntArray,
+        ringInner: Double,
+        ringOuter: Double,
+        scale: Double,
+    ): LaserBlob {
+        var wSum = 0.0
+        var uSum = 0.0
+        var vSum = 0.0
+        var sat = 0
+        var peak = 0
+        var minX = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var minY = Int.MAX_VALUE
+        var maxY = Int.MIN_VALUE
+        for (idx in pixels) {
+            val x = idx % width
+            val y = idx / width
+            val w = brightness[idx].toDouble()
+            wSum += w
+            uSum += w * x
+            vSum += w * y
+            if (whiteness[idx] >= SATURATED) sat++
+            if (redness[idx] > peak) peak = redness[idx]
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+        }
+        val u = uSum / wSum
+        val v = vSum / wSum
+        val bboxW = maxX - minX + 1
+        val bboxH = maxY - minY + 1
+        val elongation = max(bboxW, bboxH).toDouble() / max(1, min(bboxW, bboxH))
+        val fill = pixels.size.toDouble() / max(1, bboxW * bboxH)
+
+        // The annulus must sit OUTSIDE this blob's own core. A fixed radius
+        // works only for small spots: a close, large spot (measured: area 1772
+        // px, core radius ~24 px) has the fixed 13.5-25.5 px ring falling
+        // INSIDE its blown core, where R = G = B = 255 and red excess is zero
+        // by construction. That scored a plainly visible spot at bloom 0.04 and
+        // cost every 25 mm frame its pair. Scaled off the blob's own effective
+        // radius, the ring samples the bloom that is actually there.
+        val effectiveRadius = kotlin.math.sqrt(pixels.size / Math.PI)
+        val inner = max(ringInner, effectiveRadius * RING_CORE_CLEARANCE)
+        val outer = inner + RING_WIDTH_REF * scale
+        val ring = ringStats(redness, width, height, u, v, inner, outer)
+        // Red energy over core + ring, normalised out of the raw pixel count so
+        // it is comparable between frame sizes.
+        val energy = ring.total / (scale * scale)
+
+        // Core strength from the MASKED CORE AREA, not from a count of pixels
+        // above a second, higher saturation threshold.
+        //
+        // The mask has already established that these pixels are a white-ish
+        // core (min channel >= coreWhiteness). Requiring them to also clip at
+        // 240 assumed every real spot blows out, which holds on bright imagery
+        // and fails on dark: measured on a 12.5 mm capture in a shadowed
+        // recess, the second laser dot had ZERO pixels above 240 — so its core
+        // score was zero and it was passed over for a specular highlight —
+        // while showing textbook bloom on all 8 sides (ring mean 54, floor 24).
+        //
+        // Paired with sizeScore this is a band-pass on core size: too small
+        // scores low here, too large scores low there. satCount stays as a
+        // diagnostic and for appearance similarity.
+        val coreScore = pixels.size.toDouble() / (pixels.size + coreHalf)
+        // Bloom from the ring MEAN tempered by how many sectors are lit, not
+        // from the weakest sector. The floor is brittle: a true spot sitting at
+        // the edge of a shadowed pocket had ring mean 63 with 7 of 8 sectors
+        // lit, yet a floor of 0.6 — which a floor-based score rejects outright.
+        val bloomScore = (ring.mean / (ring.mean + bloomMeanHalf)) *
+            (SECTOR_FLOOR_WEIGHT + (1 - SECTOR_FLOOR_WEIGHT) * ring.sectorsLit / SECTORS)
+        val areaRef = pixels.size / (scale * scale)
+        val sizeScore = 1.0 / (1.0 + (areaRef / areaSoftMax) * (areaRef / areaSoftMax))
+        // Compactness. A projected dot is round-ish and solid; a specular streak
+        // is long and thin, and ragged texture fills its box poorly.
+        //
+        // Elongation alone cannot separate the two. Squaring it killed a 4.5:1
+        // specular streak, but also killed a real 3.46:1 spot — a dot projected
+        // obliquely onto a sloped pad face is legitimately elongated, and that
+        // cost every 30 mm frame its pair. What actually distinguishes them is
+        // absolute thickness: a streak is a few px across however long it runs,
+        // while a real spot's minor axis stays substantial. So elongation is
+        // penalised only linearly, and thinness carries the rest.
+        // Aspect and absolute thickness only. Box FILL was a third term here
+        // and did more harm than good: a large real spot has bloom-fringed,
+        // ragged edges and fills its box poorly, so fill halved the score of
+        // the biggest genuine spots. Measured, that handed the 25 mm pair of
+        // the 2026-08-27 sweep to a small blob instead of the true partner
+        // (areas 1842 + 2597 are obviously a pair; fill preferred 1842 + 196).
+        // Ragged texture is already excluded by needing a lit bloom ring and a
+        // white core, so fill was not the term carrying that job.
+        val aspect = (1.0 / elongation).coerceIn(0.0, 1.0)
+        val minorAxisRef = min(bboxW, bboxH) / scale
+        val thickness = (minorAxisRef / (minorAxisRef + minorAxisHalf)).coerceIn(0.0, 1.0)
+        val shapeScore = aspect * thickness
+
+        return LaserBlob(
+            u = u, v = v, areaPx = pixels.size, satCount = sat,
+            bboxW = bboxW, bboxH = bboxH, elongation = elongation, fillRatio = fill,
+            redEnergy = energy,
+            bloomFloor = ring.floor, bloomMean = ring.mean, bloomSectorsLit = ring.sectorsLit,
+            peakRed = peak,
+            coreScore = coreScore, bloomScore = bloomScore, shapeScore = shapeScore,
+            sizeScore = sizeScore,
+        )
+    }
+
+    private class Ring(
+        val floor: Double,
+        val mean: Double,
+        val sectorsLit: Int,
+        val total: Double,
+    )
+
+    /** Per-sector red statistics of the annulus around a candidate. */
+    private fun ringStats(
+        redness: IntArray,
+        width: Int,
+        height: Int,
+        u: Double,
+        v: Double,
+        inner: Double,
+        outer: Double,
+    ): Ring {
+        val sums = DoubleArray(SECTORS)
+        val counts = IntArray(SECTORS)
+        var total = 0.0
+        val r = outer.toInt() + 1
+        val y0 = (v - r).toInt().coerceAtLeast(0)
+        val y1 = (v + r).toInt().coerceAtMost(height - 1)
+        val x0 = (u - r).toInt().coerceAtLeast(0)
+        val x1 = (u + r).toInt().coerceAtMost(width - 1)
+        for (y in y0..y1) {
+            val dy = y - v
+            for (x in x0..x1) {
+                val dx = x - u
+                val dist = hypot(dx, dy)
+                if (dist > outer) continue
+                val red = redness[y * width + x]
+                total += red
+                if (dist < inner) continue
+                var s = ((kotlin.math.atan2(dy, dx) + Math.PI) / (2 * Math.PI) * SECTORS).toInt()
+                if (s >= SECTORS) s = SECTORS - 1
+                sums[s] += red
+                counts[s]++
+            }
+        }
+        var floor = Double.MAX_VALUE
+        var sum = 0.0
+        var lit = 0
+        for (s in 0 until SECTORS) {
+            // A sector entirely outside the frame cannot vouch for the
+            // candidate; treat it as unsupported rather than skipping it.
+            val mean = if (counts[s] == 0) 0.0 else sums[s] / counts[s]
+            if (mean < floor) floor = mean
+            if (mean >= SECTOR_LIT) lit++
+            sum += mean
+        }
+        return Ring(
+            floor = if (floor == Double.MAX_VALUE) 0.0 else floor,
+            mean = sum / SECTORS,
+            sectorsLit = lit,
+            total = total,
+        )
+    }
+
+    /** 8-connected labelling with a [link]-radius bridge over JPEG speckle. */
+    private fun components(
+        mask: BooleanArray,
+        width: Int,
+        height: Int,
+        link: Int,
+    ): List<IntArray> {
+        val seen = BooleanArray(mask.size)
+        val out = ArrayList<IntArray>()
+        val stack = ArrayDeque<Int>()
+        for (start in mask.indices) {
+            if (!mask[start] || seen[start]) continue
+            val pixels = ArrayList<Int>()
+            seen[start] = true
+            stack.addLast(start)
+            while (stack.isNotEmpty()) {
+                val idx = stack.removeLast()
+                pixels.add(idx)
+                val cx = idx % width
+                val cy = idx / width
+                for (dy in -link..link) {
+                    val ny = cy + dy
+                    if (ny < 0 || ny >= height) continue
+                    for (dx in -link..link) {
+                        val nx = cx + dx
+                        if (nx < 0 || nx >= width) continue
+                        val nb = ny * width + nx
+                        if (mask[nb] && !seen[nb]) {
+                            seen[nb] = true
+                            stack.addLast(nb)
+                        }
+                    }
+                }
+            }
+            out.add(pixels.toIntArray())
+        }
+        return out
+    }
+
+    /** Summed-area table for O(1) box means over the redness map. */
+    private class SummedArea(source: IntArray, val width: Int, val height: Int) {
+        private val sums = LongArray((width + 1) * (height + 1))
+
+        init {
+            for (y in 0 until height) {
+                var rowSum = 0L
+                for (x in 0 until width) {
+                    rowSum += source[y * width + x]
+                    sums[(y + 1) * (width + 1) + (x + 1)] =
+                        sums[y * (width + 1) + (x + 1)] + rowSum
+                }
+            }
+        }
+
+        fun boxMean(x: Int, y: Int, r: Int): Double {
+            val x0 = (x - r).coerceAtLeast(0)
+            val y0 = (y - r).coerceAtLeast(0)
+            val x1 = (x + r).coerceAtMost(width - 1)
+            val y1 = (y + r).coerceAtMost(height - 1)
+            val w = x1 - x0 + 1
+            val h = y1 - y0 + 1
+            if (w <= 0 || h <= 0) return 0.0
+            val total = sums[(y1 + 1) * (width + 1) + (x1 + 1)] -
+                sums[y0 * (width + 1) + (x1 + 1)] -
+                sums[(y1 + 1) * (width + 1) + x0] +
+                sums[y0 * (width + 1) + x0]
+            return total.toDouble() / (w * h)
+        }
+    }
+
+    companion object {
+        /** Whiteness (min channel) at which a pixel counts as a blown core. */
+        const val SATURATED = 240
+
+        const val SECTORS = 8
+
+        /** A ring sector carrying at least this much red counts as lit. */
+        const val SECTOR_LIT = 8.0
+
+        /**
+         * Masked core area, in frame px, at which [LaserBlob.coreScore] reaches
+         * 0.5. Real spots run in the hundreds; ledge reflections and specular
+         * flecks run under a hundred.
+         *
+         * Searched, not guessed: see DetectionWeightSearchTest, which scores
+         * candidate weights against a flat-target sweep and a brake-pad sweep
+         * at once. 48 of 144 combinations tie for best, so this sits at a
+         * central point of that plateau rather than on its edge.
+         */
+        const val CORE_HALF = 40.0
+
+        /**
+         * Ring-mean red excess at which the bloom term reaches 0.5. Measured:
+         * true spots run 37-67, the blown-out background runs 8-9. Value chosen
+         * by the same weight search as [CORE_HALF].
+         */
+        const val BLOOM_MEAN_HALF = 30.0
+
+        /**
+         * Floor of the sectors-lit multiplier. A spot lit on only half its
+         * sides keeps most of its bloom credit — a shadowed pocket is a fact
+         * about the scene, not evidence against the spot — while a candidate
+         * lit on no side loses a third of it.
+         */
+        const val SECTOR_FLOOR_WEIGHT = 0.35
+
+        /**
+         * Core area, in reference px^2, at which [LaserBlob.sizeScore] falls to
+         * 0.5. Real spots measured 400-1000; the background 5000-11000.
+         */
+        const val AREA_SOFT_MAX = 1800.0
+
+        /**
+         * Multiple of a blob's effective radius at which its bloom ring starts,
+         * so the annulus clears the blown core instead of measuring inside it.
+         */
+        const val RING_CORE_CLEARANCE = 1.35
+
+        /** Width of the bloom annulus, in reference px. */
+        const val RING_WIDTH_REF = 9.0
+
+        /**
+         * Minimum candidate quality to be considered for a pair. A floor, not a
+         * gate on the frame: it only stops obvious non-spots from being paired
+         * when nothing better exists.
+         */
+        const val MIN_PAIR_QUALITY = 0.02
+
+        /**
+         * Whiteness bars tried, in order, when a frame yields fewer than two
+         * credible candidates. Each one shrinks the cores further toward
+         * their centers, reopening a gap that [components]' link radius had
+         * closed. Stops at the first bar that produces a usable pair.
+         */
+        val WHITENESS_ESCALATION = intArrayOf(220, 235, 245)
+
+        /**
+         * Ring sectors that must carry red before a candidate can be paired.
+         *
+         * A laser dot is surrounded by its own bloom on essentially every side;
+         * a specular highlight on machined metal is not. This separates them
+         * cleanly where a composite score does not: across dataset 2 all 64
+         * correctly selected spots had 7 or 8 of 8 sectors lit, while the
+         * highlight that stole a pair on dataset 3 had 3, and the next
+         * pretender had 4.
+         *
+         * Relaxed from 7 to 6 by the weight search: on the 80 deg lens the true
+         * partner reads 6 lit at 60 mm and at 130 mm, so a threshold of 7 filtered
+         * it out of pairing entirely and handed both distances to a far-off blob.
+         * Six still excludes every impostor seen so far, which run 3 to 5.
+         *
+         * Note this is a COUNT of lit sectors, not the old hard threshold on
+         * the weakest sector's magnitude — that one rejected real spots sitting
+         * at the edge of a shadow, whose weakest sector can read near zero
+         * while seven others are strongly lit.
+         */
+        const val MIN_PAIR_SECTORS_LIT = 6
+
+        /**
+         * Pair score at which reported detection confidence reaches 0.5.
+         *
+         * Calibrated against observed pair scores rather than picked: correct
+         * pairs on real sweeps score 0.014-0.071, so a half-point of 0.02 put
+         * every genuine detection between 0.41 and 0.78 and inflated the
+         * reported depth uncertainty about twofold across the board. At 0.005
+         * a typical good pair lands near 0.9, and only genuinely weak pairs
+         * are penalised.
+         */
+        const val CONFIDENCE_HALF = 0.005
+
+        /**
+         * Minor-axis length, in reference px, at which the thickness term
+         * reaches 0.5. Measured: real spots run 15-30 px across their short
+         * axis; specular streaks on machined edges run 4-8.
+         */
+        const val MINOR_AXIS_HALF = 9.0
+    }
+}
+

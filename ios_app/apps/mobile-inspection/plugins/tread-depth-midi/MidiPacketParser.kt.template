@@ -1,0 +1,204 @@
+package __PACKAGE_NAME__.treaddepth
+
+/**
+ * A Control Change message extracted from the raw MIDI byte stream.
+ * [channel] is zero-based (status-byte nibble): the ICD's "channel 1" is 0.
+ */
+data class ControlChange(val channel: Int, val controller: Int, val value: Int)
+
+/**
+ * Everything one [MidiPacketParser.feed] call completed.
+ *
+ * SysEx is carried alongside Control Changes rather than instead of them
+ * because both matter: CC 16 is the measurement/capture stream and SysEx is
+ * the storage protocol, and a single delivery can finish one of each.
+ */
+data class MidiMessages(
+    val controlChanges: List<ControlChange> = emptyList(),
+    /** Complete SysEx messages, `F0` through `F7` inclusive. */
+    val sysEx: List<ByteArray> = emptyList(),
+) {
+    companion object {
+        val EMPTY = MidiMessages()
+    }
+}
+/**
+ * Stateful MIDI 1.0 byte-stream parser, scoped to this app's needs: it reliably
+ * extracts Control Change and SysEx messages and safely skips all other valid
+ * MIDI traffic. It is NOT a general-purpose MIDI stack — Android's MIDI API is
+ * the transport.
+ *
+ * Android delivers MIDI bytes with no message-boundary alignment guarantee, so a
+ * three-byte CC may arrive split across any number of [feed] calls — and a
+ * multi-kilobyte SysEx carrying a calibration blob certainly will be. This
+ * parser therefore:
+ *  - buffers partial messages across calls,
+ *  - handles running status (status byte omitted on repeat messages),
+ *  - tolerates System Realtime bytes (F8..FF) interleaved anywhere, even inside
+ *    a message or a SysEx, without disturbing parser state,
+ *  - reassembles SysEx (F0..F7) and returns each complete one; SysEx and other
+ *    System Common messages also cancel running status per the MIDI spec,
+ *  - ignores stray data bytes that arrive with no active status.
+ *
+ * Pure Kotlin, no Android dependencies.
+ */
+class MidiPacketParser {
+
+    private var runningStatus = 0 // 0 = none
+    private var data1 = -1
+    private var inSysEx = false
+    private var sysExBuffer = ByteArray(INITIAL_SYSEX_CAPACITY)
+    private var sysExLength = 0
+
+    /**
+     * True once the current SysEx has outgrown [MAX_SYSEX_BYTES]. The rest of
+     * it is consumed and discarded rather than delivered half-complete, and
+     * rather than being allowed to grow the buffer without bound.
+     */
+    private var sysExOverflowed = false
+
+    /**
+     * Consumes [count] bytes of [data] starting at [offset] and returns every
+     * message they complete. Anything else is parsed past but never returned.
+     */
+    fun feed(data: ByteArray, offset: Int = 0, count: Int = data.size - offset): MidiMessages {
+        var ccs: ArrayList<ControlChange>? = null
+        var sysExes: ArrayList<ByteArray>? = null
+        for (i in offset until offset + count) {
+            val b = data[i].toInt() and 0xFF
+            when {
+                b >= 0xF8 -> {
+                    // System Realtime: may appear anywhere, including mid-message
+                    // and mid-SysEx, and must not disturb running status, a
+                    // partial message or SysEx reassembly — EXCEPT System Reset
+                    // (FF), which per MIDI 1.0 returns the receiver to power-up
+                    // state: running status, any partial message and any open
+                    // SysEx are discarded.
+                    if (b == 0xFF) reset()
+                }
+                b == 0xF0 -> {
+                    // A new SysEx start abandons any unterminated one before it;
+                    // a truncated message is never delivered.
+                    startSysEx()
+                    runningStatus = 0
+                    data1 = -1
+                }
+                b == 0xF7 -> {
+                    // EOX. Only completes a SysEx we actually saw start.
+                    val done = finishSysEx()
+                    if (done != null) {
+                        if (sysExes == null) sysExes = ArrayList(1)
+                        sysExes.add(done)
+                    }
+                    runningStatus = 0
+                    data1 = -1
+                }
+                b > 0xF0 -> {
+                    // Other System Common: cancels running status and abandons
+                    // any open SysEx.
+                    abandonSysEx()
+                    runningStatus = 0
+                    data1 = -1
+                }
+                b >= 0x80 -> {
+                    // Channel status byte: starts a new message, ends any SysEx
+                    // (a new status implicitly terminates an unterminated SysEx,
+                    // which is therefore discarded rather than delivered).
+                    abandonSysEx()
+                    runningStatus = b
+                    data1 = -1
+                }
+                else -> {
+                    // Data byte (0..127)
+                    if (inSysEx) {
+                        appendSysEx(b)
+                    } else if (runningStatus == 0) {
+                        // Stray data with no active status: skip.
+                    } else if (twoDataBytes(runningStatus)) {
+                        if (data1 < 0) {
+                            data1 = b
+                        } else {
+                            if (runningStatus and 0xF0 == 0xB0) {
+                                if (ccs == null) ccs = ArrayList(1)
+                                ccs.add(ControlChange(runningStatus and 0x0F, data1, b))
+                            }
+                            data1 = -1 // running status stays active for the next message
+                        }
+                    } else {
+                        // One-data-byte message (Program Change / Channel Pressure):
+                        // complete here; nothing to emit since it is never a CC.
+                    }
+                }
+            }
+        }
+        return if (ccs == null && sysExes == null) {
+            MidiMessages.EMPTY
+        } else {
+            MidiMessages(ccs ?: emptyList(), sysExes ?: emptyList())
+        }
+    }
+
+    /** Drops any partial message and running status, e.g. on port reconnect. */
+    fun reset() {
+        runningStatus = 0
+        data1 = -1
+        abandonSysEx()
+    }
+
+    private fun startSysEx() {
+        inSysEx = true
+        sysExOverflowed = false
+        sysExLength = 0
+        appendSysEx(0xF0)
+    }
+
+    private fun abandonSysEx() {
+        inSysEx = false
+        sysExOverflowed = false
+        sysExLength = 0
+    }
+
+    /** Returns the completed message, or null if none was open or it overflowed. */
+    private fun finishSysEx(): ByteArray? {
+        if (!inSysEx) return null
+        val overflowed = sysExOverflowed
+        appendSysEx(0xF7)
+        val out = if (overflowed) null else sysExBuffer.copyOf(sysExLength)
+        abandonSysEx()
+        return out
+    }
+
+    private fun appendSysEx(b: Int) {
+        if (sysExOverflowed) return
+        if (sysExLength == MAX_SYSEX_BYTES) {
+            sysExOverflowed = true
+            return
+        }
+        if (sysExLength == sysExBuffer.size) {
+            sysExBuffer = sysExBuffer.copyOf(
+                minOf(MAX_SYSEX_BYTES, sysExBuffer.size * 2)
+            )
+        }
+        sysExBuffer[sysExLength++] = b.toByte()
+    }
+
+    private fun twoDataBytes(status: Int): Boolean {
+        // Program Change (Cx) and Channel Pressure (Dx) carry one data byte;
+        // all other channel messages carry two.
+        val type = status and 0xF0
+        return type != 0xC0 && type != 0xD0
+    }
+
+    companion object {
+        /**
+         * Ceiling on one reassembled SysEx.
+         *
+         * The largest message the tool can send is a full 4064-byte slot, which
+         * is about 4.7 KB on the wire; this leaves generous headroom while
+         * still bounding what a malformed or hostile stream can allocate.
+         */
+        const val MAX_SYSEX_BYTES = 8192
+
+        private const val INITIAL_SYSEX_CAPACITY = 64
+    }
+}

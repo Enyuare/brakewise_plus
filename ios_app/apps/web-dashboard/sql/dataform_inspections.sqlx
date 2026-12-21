@@ -1,0 +1,161 @@
+config {
+  type: "incremental",
+  uniqueKey: ["session_id", "_merge_wheel_location", "customer_id"], // Ensures updates overwrite existing rows instead of duplicating
+  bigquery: {
+    partitionBy: "updated_date",
+    clusterBy: ["customer_id", "device_id"]
+  }
+}
+
+-- Reference copy of definitions/inspections.sqlx in the GCP-hosted Dataform
+-- repository `brakewise-dataform` (ati-inspections, us-central1), which builds
+-- dataform_intermediate.inspections for the dashboard. The Dataform
+-- repository is the source of truth; this copy is here so changes get reviewed
+-- with the dashboard code that reads them (src/server/queries.ts,
+-- src/server/inspectionRows.ts). Keep the two in step.
+--
+-- 2026-11-27: one row per wheel with a live photo OR a wheel_metadata entry
+-- (it was photos only, so a wheel measured without a brake photo, as in a
+-- tire-only inspection, lost its tread and pad readings and such inspections
+-- never reached the dashboard). Same columns, key, partitioning and
+-- clustering as before (previous version: Dataform commit de04365).
+
+-- One row per wheel with a live photo or a wheel_metadata entry. A session
+-- with neither (failure-only, or details only) gets one __SESSION__ row with
+-- wheel_location NULL. Session columns come from the session on every row.
+--
+-- metadata/<session_id>.json is overwritten on every sync, so each run
+-- rewrites all rows of a synced session. MERGE never deletes: a key a session
+-- stops producing (its __SESSION__ row once it has wheels) keeps older
+-- values, so readers take session columns from the newest updated_at.
+
+with snapshots as (
+  select ad.synced_at, ad.device_id, ad.session, ad.photos, ad.wheel_metadata
+  from `ati-inspections.metadata.app_data` as ad
+  where ad.session.id is not null
+  -- Incremental runs only read sessions synced since the last run
+  ${when(incremental(), `
+    and ad.synced_at >= (select coalesce(max(synced_at), 0) from ${self()})
+  `)}
+  -- One snapshot per session: MERGE fails if a key appears twice
+  qualify row_number() over (partition by ad.session.id order by ad.synced_at desc) = 1
+),
+
+live_photos as (
+  -- A retake soft-deletes the wheel's previous photo (mobile
+  -- services/capturedPhoto.ts); keep the newest anyway for older app versions.
+  select
+    s.session.id as session_id,
+    p.wheel_location,
+    p.classification_mm,
+    p.classification_text,
+    p.confidence,
+    p.score,
+    p.output_gcs_url,
+    p.created_at
+  from snapshots as s, unnest(s.photos) as p
+  where p.deleted_at is null
+    and p.wheel_location is not null
+  qualify row_number() over (
+    partition by s.session.id, p.wheel_location
+    order by p.created_at desc, p.id desc
+  ) = 1
+),
+
+measured_wheels as (
+  -- Every entry, even one whose readings were all cleared, so a cleared
+  -- reading overwrites the old row instead of lingering. The app keeps one
+  -- entry per wheel (unique index); dedupe anyway.
+  select
+    s.session.id as session_id,
+    m.wheel_location,
+    m.brake_lining_mm,
+    m.outer_pad_mm,
+    m.inner_pad_mm,
+    m.outer_tread_mm,
+    m.center_tread_mm,
+    m.inner_tread_mm
+  from snapshots as s, unnest(s.wheel_metadata) as m
+  where m.wheel_location is not null
+  qualify row_number() over (
+    partition by s.session.id, m.wheel_location
+    order by m.updated_at desc
+  ) = 1
+),
+
+wheels as (
+  select
+    coalesce(p.session_id, m.session_id) as session_id,
+    coalesce(p.wheel_location, m.wheel_location) as wheel_location,
+    p.classification_mm,
+    p.classification_text,
+    p.confidence,
+    p.score,
+    p.output_gcs_url,
+    p.created_at as photo_created_at,
+    m.brake_lining_mm,
+    m.outer_pad_mm,
+    m.inner_pad_mm,
+    m.outer_tread_mm,
+    m.center_tread_mm,
+    m.inner_tread_mm
+  from live_photos as p
+  full outer join measured_wheels as m
+    on m.session_id = p.session_id
+   and m.wheel_location = p.wheel_location
+),
+
+inspection_rows as (
+  -- A session without wheels yields one row with every wheel column NULL
+  select s.synced_at, s.device_id, s.session, w.* except (session_id)
+  from snapshots as s
+  left join wheels as w on w.session_id = s.session.id
+)
+
+select
+    r.synced_at as synced_at,
+    d.customer_id as customer_id,
+    r.device_id as device_id,
+    r.session.id as session_id,
+    r.session.identifier as session_identifier,
+    r.session.license_plate as license_plate,
+    r.session.vin as vin,
+    r.session.year as year,
+    r.session.make as make,
+    r.session.model as model,
+    r.session.mileage as mileage,
+    coalesce(r.session.identifier, r.session.license_plate, r.session.vin) as customer_vehicle_id,
+    r.session.updated_at as updated_at,
+    coalesce(r.wheel_location, "__SESSION__") as _merge_wheel_location,
+    r.wheel_location as wheel_location,
+    r.classification_mm as classification_mm,
+    r.classification_text as classification_text,
+    r.confidence as confidence,
+    r.score as score,
+    r.outer_tread_mm as outer_tread_mm,
+    r.center_tread_mm as center_tread_mm,
+    r.inner_tread_mm as inner_tread_mm,
+    r.output_gcs_url as output_gcs_url,
+    -- A measured wheel takes the session's time, so the inspection date
+    -- doesn't move to when a reading was entered
+    coalesce(r.photo_created_at, r.session.created_at) as created_at,
+    r.brake_lining_mm as brake_lining_mm,
+    r.outer_pad_mm as outer_pad_mm,
+    r.inner_pad_mm as inner_pad_mm,
+    r.session.deleted_at as deleted_at,
+    r.session.failure_reason as failure_reason,
+    r.session.failure_notes as failure_notes,
+    r.session.failure_wheels as failure_wheels,
+    r.session.wheel_lock_key_location as wheel_lock_key_location,
+    r.session.vehicle_location as vehicle_location,
+    r.session.tire_make as tire_make,
+    r.session.tire_model as tire_model,
+    r.session.tire_year as tire_year,
+    r.session.tire_size as tire_size,
+    timestamp_millis(coalesce(r.photo_created_at, r.session.created_at)) as created_datetime,
+    date(timestamp_millis(coalesce(r.photo_created_at, r.session.created_at))) as created_date,
+    date(timestamp_millis(r.session.updated_at)) as updated_date
+from inspection_rows as r
+-- distinct: a duplicated (customer, device) pair would duplicate keys and fail the MERGE
+join (select distinct customer_id, device_id from ${ref("devices")}) as d
+  on d.device_id = r.device_id

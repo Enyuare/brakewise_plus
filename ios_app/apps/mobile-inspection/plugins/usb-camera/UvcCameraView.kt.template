@@ -1,0 +1,612 @@
+package __PACKAGE_NAME__.uvccamera
+
+import android.content.Context
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.hardware.usb.UsbDevice
+import android.util.Log
+import android.view.Gravity
+import android.view.TextureView
+import android.widget.FrameLayout
+import android.widget.TextView
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.uimanager.ThemedReactContext
+import com.facebook.react.uimanager.events.RCTEventEmitter
+import com.jiangdg.ausbc.MultiCameraClient
+import com.jiangdg.ausbc.callback.ICameraStateCallBack
+import com.jiangdg.ausbc.callback.ICaptureCallBack
+import com.jiangdg.ausbc.callback.IDeviceConnectCallBack
+import com.jiangdg.ausbc.callback.IPreviewDataCallBack
+import com.jiangdg.ausbc.camera.bean.CameraRequest
+import com.jiangdg.ausbc.camera.bean.PreviewSize
+import com.jiangdg.ausbc.utils.MediaUtils
+import com.serenegiant.usb.USBMonitor
+import java.io.File
+
+class UvcCameraView(context: Context) : FrameLayout(context), ICameraStateCallBack {
+
+    private var cameraClient: MultiCameraClient? = null
+    private var cameraMap: MutableMap<Int, MultiCameraClient.Camera> = mutableMapOf()
+    private var currentCamera: MultiCameraClient.Camera? = null
+    private var previewView: TextureView? = null
+    private var statusText: TextView? = null
+    private var targetDeviceId: Int = -1
+    private var isSurfaceReady = false
+    private var pendingCamera: MultiCameraClient.Camera? = null
+    private var pendingCtrlBlock: USBMonitor.UsbControlBlock? = null
+
+    // For frame capture
+    private var pendingCaptureCallback: ICaptureCallBack? = null
+    private var pendingCapturePath: String? = null
+    private var pendingFrameWaitCount: Int = 0
+    private var pendingFrameWaitCallback: (() -> Unit)? = null
+    // Start with the BrakeWise Pro camera's native mode. Known Oasis/Vividia
+    // dual-camera devices override this before opening so their first frame is
+    // already the side view. Once open, the advertised modes are authoritative.
+    private var previewWidth: Int = BRAKEWISE_PRO_PREVIEW_WIDTH
+    private var previewHeight: Int = BRAKEWISE_PRO_PREVIEW_HEIGHT
+    private var hasSelectedPreferredResolution: Boolean = false
+
+    // Visible dimensions of the last captured frame
+    var lastCaptureWidth: Int = 0
+        private set
+    var lastCaptureHeight: Int = 0
+        private set
+
+    // Track resolution changes to suppress "Camera closed" message
+    private var isChangingResolution: Boolean = false
+    private var hasOpenedCamera: Boolean = false
+    private var isViewActive: Boolean = false
+
+    init {
+        setupView()
+    }
+
+    private fun setupView() {
+        // TextureView (not SurfaceView) so the preview can be scaled and cropped
+        // with a transform, like any other view.
+        previewView = TextureView(context).apply {
+            layoutParams = LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                LayoutParams.MATCH_PARENT
+            )
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    isSurfaceReady = true
+                    applyPreviewTransform()
+                    openPendingCamera()
+                }
+
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    applyPreviewTransform()
+                }
+
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    isSurfaceReady = false
+                    pendingCamera = null
+                    pendingCtrlBlock = null
+                    closeCamera()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+            }
+        }
+        addView(previewView)
+
+        // Status text overlay
+        statusText = TextView(context).apply {
+            layoutParams = LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 16f
+            text = "Initializing camera..."
+        }
+        addView(statusText)
+    }
+
+    /**
+     * Fill the preview with the frame at its true aspect ratio, cropping the
+     * overflow (center crop, like the iOS preview). A TextureView stretches
+     * each frame to its own size, so a landscape frame in a tall preview
+     * would otherwise be squeezed horizontally. Captures are unaffected.
+     */
+    private fun applyPreviewTransform() {
+        val view = previewView ?: return
+        val viewWidth = view.width.toFloat()
+        val viewHeight = view.height.toFloat()
+        if (viewWidth <= 0f || viewHeight <= 0f || previewWidth <= 0 || previewHeight <= 0) {
+            return
+        }
+        val scale = maxOf(viewWidth / previewWidth, viewHeight / previewHeight)
+        val matrix = Matrix().apply {
+            setScale(
+                previewWidth * scale / viewWidth,
+                previewHeight * scale / viewHeight,
+                viewWidth / 2f,
+                viewHeight / 2f
+            )
+        }
+        view.setTransform(matrix)
+    }
+
+    private fun emitCameraReady() {
+        if (!isViewActive) {
+            return
+        }
+
+        val reactContext = context as? ThemedReactContext ?: return
+        reactContext.getJSModule(RCTEventEmitter::class.java)
+            .receiveEvent(id, "onCameraReady", Arguments.createMap())
+    }
+
+    private fun emitCameraError(message: String) {
+        if (!isViewActive) {
+            return
+        }
+
+        val reactContext = context as? ThemedReactContext ?: return
+        val event = Arguments.createMap().apply {
+            putString("message", message)
+        }
+        reactContext.getJSModule(RCTEventEmitter::class.java)
+            .receiveEvent(id, "onCameraError", event)
+    }
+
+    private fun reportCameraError(message: String) {
+        post {
+            statusText?.visibility = VISIBLE
+            statusText?.text = message
+            emitCameraError(message)
+        }
+    }
+
+    fun setDeviceId(deviceId: Int) {
+        targetDeviceId = deviceId
+        hasSelectedPreferredResolution = false
+        initClient()
+
+        val client = cameraClient ?: return
+        val devices = client.getDeviceList() ?: return
+        val device = devices.find {
+            it.deviceId == deviceId && it.isUvcCamera()
+        }
+
+        if (device != null) {
+            val initialSize = initialPreviewSizeFor(device)
+            previewWidth = initialSize.first
+            previewHeight = initialSize.second
+            if (!cameraMap.containsKey(device.deviceId)) {
+                cameraMap[device.deviceId] = MultiCameraClient.Camera(context, device)
+            }
+            statusText?.text = "Connecting to " + (device.productName ?: "camera") + "..."
+            // Request permission - this will trigger onConnectDev when granted
+            client.requestPermission(device)
+        } else {
+            reportCameraError("Device not found")
+        }
+    }
+
+    fun autoConnect() {
+        initClient()
+
+        val client = cameraClient ?: return
+        val devices = (client.getDeviceList() ?: emptyList()).filter {
+            it.isUvcCamera()
+        }
+
+        if (devices.isNotEmpty()) {
+            setDeviceId(devices.first().deviceId)
+        } else {
+            reportCameraError("No USB camera detected")
+        }
+    }
+
+    private fun initClient() {
+        if (cameraClient != null) return
+
+        cameraClient = MultiCameraClient(context, object : IDeviceConnectCallBack {
+            override fun onAttachDev(device: UsbDevice?) {
+                device ?: return
+                if (!device.isUvcCamera()) return
+                if (cameraMap.containsKey(device.deviceId)) return
+
+                // Create camera instance and store in map
+                val camera = MultiCameraClient.Camera(context, device)
+                cameraMap[device.deviceId] = camera
+
+                // If this is our target device, request permission
+                if (device.deviceId == targetDeviceId || targetDeviceId == -1) {
+                    cameraClient?.requestPermission(device)
+                }
+            }
+
+            override fun onDetachDec(device: UsbDevice?) {
+                device ?: return
+                cameraMap.remove(device.deviceId)
+                if (currentCamera != null && device.deviceId == targetDeviceId) {
+                    currentCamera = null
+                    hasOpenedCamera = false
+                    reportCameraError("Camera disconnected")
+                }
+            }
+
+            override fun onConnectDev(
+                device: UsbDevice?,
+                ctrlBlock: USBMonitor.UsbControlBlock?
+            ) {
+                device ?: return
+                ctrlBlock ?: return
+
+                if (targetDeviceId != -1 && device.deviceId != targetDeviceId) {
+                    return
+                }
+
+                val camera = cameraMap[device.deviceId] ?: return
+                openCameraIfReady(camera, ctrlBlock)
+            }
+
+            override fun onDisConnectDec(
+                device: UsbDevice?,
+                ctrlBlock: USBMonitor.UsbControlBlock?
+            ) {
+                device ?: return
+                if (device.deviceId == targetDeviceId) {
+                    hasOpenedCamera = false
+                }
+                cameraMap[device.deviceId]?.closeCamera()
+            }
+
+            override fun onCancelDev(device: UsbDevice?) {
+                reportCameraError("Permission denied")
+            }
+        })
+        try {
+            cameraClient?.register()
+        } catch (e: Exception) {
+            Log.w("UvcCameraView", "Failed to register USB monitor: ${e.message}")
+            reportCameraError("USB camera not supported on this device")
+        }
+    }
+
+    // ICameraStateCallBack implementation
+    override fun onCameraState(
+        self: MultiCameraClient.Camera,
+        code: ICameraStateCallBack.State,
+        msg: String?
+    ) {
+        post {
+            when (code) {
+                ICameraStateCallBack.State.OPENED -> {
+                    hasOpenedCamera = true
+
+                    val activeSize = self.getPreviewSize()
+                    if (!hasSelectedPreferredResolution) {
+                        hasSelectedPreferredResolution = true
+                        val supportedSizes = self.getAllPreviewSizes() ?: emptyList()
+                        Log.i(
+                            TAG,
+                            "Supported preview modes: " + supportedSizes.joinToString {
+                                "${it.width}x${it.height}"
+                            }
+                        )
+                        val preferredSize = selectPreferredPreviewSize(supportedSizes)
+
+                        if (
+                            preferredSize != null &&
+                            (activeSize?.width != preferredSize.width ||
+                                activeSize.height != preferredSize.height)
+                        ) {
+                            Log.i(
+                                TAG,
+                                "Switching from ${activeSize?.width}x${activeSize?.height} " +
+                                    "to preferred ${preferredSize.width}x${preferredSize.height}"
+                            )
+                            isChangingResolution = true
+                            statusText?.visibility = VISIBLE
+                            statusText?.text = "Optimizing camera..."
+                            previewWidth = preferredSize.width
+                            previewHeight = preferredSize.height
+                            self.updateResolution(preferredSize.width, preferredSize.height)
+                            return@post
+                        }
+                    }
+
+                    isChangingResolution = false
+                    activeSize?.let {
+                        previewWidth = it.width
+                        previewHeight = it.height
+                    }
+                    applyPreviewTransform()
+                    Log.i(TAG, "Camera ready at ${previewWidth}x${previewHeight}")
+                    statusText?.visibility = GONE
+                    emitCameraReady()
+                }
+                ICameraStateCallBack.State.CLOSED -> {
+                    // Don't show "Camera closed" during resolution changes.
+                    if (!isChangingResolution && hasOpenedCamera) {
+                        hasOpenedCamera = false
+                        statusText?.visibility = VISIBLE
+                        statusText?.text = "Camera closed"
+                        emitCameraError("Camera closed")
+                    }
+                }
+                ICameraStateCallBack.State.ERROR -> {
+                    isChangingResolution = false
+                    hasOpenedCamera = false
+                    val errorMessage = "Camera error: " + (msg ?: "unknown")
+                    statusText?.visibility = VISIBLE
+                    statusText?.text = errorMessage
+                    emitCameraError(errorMessage)
+                }
+            }
+        }
+    }
+
+    private fun openCameraIfReady(
+        camera: MultiCameraClient.Camera,
+        ctrlBlock: USBMonitor.UsbControlBlock?
+    ) {
+        if (ctrlBlock == null) return
+
+        if (!isSurfaceReady) {
+            pendingCamera = camera
+            pendingCtrlBlock = ctrlBlock
+            return
+        }
+
+        val preview = previewView ?: return
+        camera.setUsbControlBlock(ctrlBlock)
+        camera.setCameraStateCallBack(this)
+
+        // Set preview dimensions
+        val request = CameraRequest.Builder()
+            .setPreviewWidth(previewWidth)
+            .setPreviewHeight(previewHeight)
+            .create()
+
+        applyPreviewTransform()
+        camera.openCamera(preview, request)
+        currentCamera = camera
+
+        // Add preview data callback for frame capture (v3.2.7 API: 2 params)
+        camera.addPreviewDataCallBack(object : IPreviewDataCallBack {
+            override fun onPreviewData(
+                data: ByteArray?,
+                format: IPreviewDataCallBack.DataFormat
+            ) {
+                val completedFrameWait = synchronized(this@UvcCameraView) {
+                    if (pendingFrameWaitCount <= 0) {
+                        null
+                    } else {
+                        pendingFrameWaitCount--
+                        if (pendingFrameWaitCount == 0) {
+                            pendingFrameWaitCallback.also {
+                                pendingFrameWaitCallback = null
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                }
+                completedFrameWait?.let { post(it) }
+
+                // Only process if we have a pending capture
+                val callback = pendingCaptureCallback ?: return
+                val path = pendingCapturePath ?: return
+
+                // Clear pending capture immediately to avoid duplicate processing
+                pendingCaptureCallback = null
+                pendingCapturePath = null
+
+                if (data == null) {
+                    post { callback.onError("No frame data available") }
+                    return
+                }
+
+                try {
+                    val activePreviewSize = camera.getPreviewSize()
+                    val captureWidth = activePreviewSize?.width ?: previewWidth
+                    val captureHeight = activePreviewSize?.height ?: previewHeight
+
+                    if (captureWidth <= 0 || captureHeight <= 0) {
+                        post {
+                            callback.onError(
+                                "Invalid preview size: ${captureWidth}x${captureHeight}"
+                            )
+                        }
+                        return
+                    }
+
+                    val expectedSize = captureWidth * captureHeight * 3 / 2
+                    if (data.size != expectedSize) {
+                        Log.w(
+                            "UvcCameraView",
+                            "Unexpected NV21 buffer size: ${data.size}B for ${captureWidth}x${captureHeight} (expected ${expectedSize}B)"
+                        )
+                    }
+
+                    lastCaptureWidth = captureWidth
+                    lastCaptureHeight = captureHeight
+
+                    val file = File(path)
+                    file.parentFile?.mkdirs()
+
+                    val saved = MediaUtils.saveYuv2Jpeg(
+                        file.absolutePath,
+                        data,
+                        captureWidth,
+                        captureHeight
+                    )
+                    if (!saved) {
+                        post { callback.onError("Failed to save image") }
+                        return
+                    }
+
+                    post { callback.onComplete(path) }
+                } catch (e: Exception) {
+                    post { callback.onError(e.message ?: "Failed to save image") }
+                }
+            }
+        })
+    }
+
+    private fun openPendingCamera() {
+        val camera = pendingCamera ?: return
+        val ctrlBlock = pendingCtrlBlock ?: return
+        pendingCamera = null
+        pendingCtrlBlock = null
+        openCameraIfReady(camera, ctrlBlock)
+    }
+
+    fun capturePhoto(path: String, callback: ICaptureCallBack) {
+        val cam = currentCamera
+        if (cam == null) {
+            callback.onError("Camera is not open")
+            return
+        }
+
+        // Set pending capture - next preview frame will be saved
+        callback.onBegin()
+        pendingCaptureCallback = callback
+        pendingCapturePath = path
+    }
+
+    /** Resolves after fresh preview frames have arrived following a light change. */
+    fun awaitPreviewFrames(
+        count: Int,
+        onComplete: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (currentCamera == null) {
+            onError("Camera is not open")
+            return
+        }
+        if (count <= 0) {
+            onComplete()
+            return
+        }
+        synchronized(this) {
+            pendingFrameWaitCount = count
+            pendingFrameWaitCallback = onComplete
+        }
+    }
+
+    fun getPreviewSizes(): List<PreviewSize> {
+        val cam = currentCamera ?: return emptyList()
+        return cam.getAllPreviewSizes() ?: emptyList()
+    }
+
+    fun updateResolution(width: Int, height: Int) {
+        val cam = currentCamera ?: return
+        isChangingResolution = true
+        statusText?.visibility = VISIBLE
+        statusText?.text = "Switching camera..."
+        previewWidth = width
+        previewHeight = height
+        cam.updateResolution(width, height)
+    }
+
+    fun getCurrentResolution(): Pair<Int, Int> {
+        val activeSize = currentCamera?.getPreviewSize()
+        return Pair(
+            activeSize?.width ?: previewWidth,
+            activeSize?.height ?: previewHeight
+        )
+    }
+
+    fun closeCamera() {
+        hasOpenedCamera = false
+        currentCamera?.closeCamera()
+        currentCamera = null
+    }
+
+    override fun onDetachedFromWindow() {
+        isViewActive = false
+        super.onDetachedFromWindow()
+        closeCamera()
+        cameraMap.clear()
+        cameraClient?.unRegister()
+        cameraClient?.destroy()
+        cameraClient = null
+        UvcCameraViewManager.currentView = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        isViewActive = true
+        UvcCameraViewManager.currentView = this
+    }
+
+    private fun selectPreferredPreviewSize(sizes: List<PreviewSize>): PreviewSize? {
+        val validSizes = sizes.filter { it.width > 0 && it.height > 0 }
+        if (validSizes.isEmpty()) {
+            return null
+        }
+
+        /*
+         * The Oasis/Vividia borescope exposes its front and side cameras as
+         * streaming modes on one USB device. 1280x704 is the tested optimal
+         * side-camera mode. This non-standard height is also a strong device
+         * signature, so it must win before the generic 1280x720 preference.
+         */
+        validSizes.firstOrNull {
+            it.width == OASIS_SIDE_PREVIEW_WIDTH &&
+                it.height == OASIS_SIDE_PREVIEW_HEIGHT
+        }?.let { return it }
+
+        // BrakeWise Pro laser calibration is built for its native 1280x720 mode.
+        validSizes.firstOrNull {
+            it.width == BRAKEWISE_PRO_PREVIEW_WIDTH &&
+                it.height == BRAKEWISE_PRO_PREVIEW_HEIGHT
+        }?.let { return it }
+
+        val sixteenByNineSizes = validSizes.filter {
+            it.width.toLong() * 9L == it.height.toLong() * 16L
+        }
+        if (sixteenByNineSizes.isNotEmpty()) {
+            return sixteenByNineSizes.minWithOrNull(
+                compareBy<PreviewSize>(
+                    { distanceFromTarget(it) },
+                    { -(it.width.toLong() * it.height.toLong()) }
+                )
+            )
+        }
+
+        return validSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    }
+
+    private fun distanceFromTarget(size: PreviewSize): Long {
+        val widthDelta = size.width.toLong() - BRAKEWISE_PRO_PREVIEW_WIDTH
+        val heightDelta = size.height.toLong() - BRAKEWISE_PRO_PREVIEW_HEIGHT
+        return widthDelta * widthDelta + heightDelta * heightDelta
+    }
+
+    private fun initialPreviewSizeFor(device: UsbDevice): Pair<Int, Int> {
+        return if ((device.vendorId to device.productId) in DUAL_CAMERA_USB_IDS) {
+            Log.i(
+                TAG,
+                "Opening known dual camera " +
+                    "%04X:%04X in side-view mode".format(device.vendorId, device.productId)
+            )
+            Pair(OASIS_SIDE_PREVIEW_WIDTH, OASIS_SIDE_PREVIEW_HEIGHT)
+        } else {
+            Pair(BRAKEWISE_PRO_PREVIEW_WIDTH, BRAKEWISE_PRO_PREVIEW_HEIGHT)
+        }
+    }
+
+    companion object {
+        private const val TAG = "UvcCameraView"
+        private const val OASIS_SIDE_PREVIEW_WIDTH = 1280
+        private const val OASIS_SIDE_PREVIEW_HEIGHT = 704
+        private const val BRAKEWISE_PRO_PREVIEW_WIDTH = 1280
+        private const val BRAKEWISE_PRO_PREVIEW_HEIGHT = 720
+        private val DUAL_CAMERA_USB_IDS = setOf(
+            0x3301 to 0x2003,
+            0x0C45 to 0x6300,
+        )
+    }
+}

@@ -1,0 +1,479 @@
+package __PACKAGE_NAME__.treaddepth
+
+import java.util.zip.CRC32
+
+/**
+ * The tool's on-board calibration storage protocol, as firmware
+ * `bcdDevice >= 0x0200` actually speaks it.
+ *
+ * Two slots live in the tool's W25Q128 flash:
+ *
+ *  - **Slot 0** — a fixed 36-byte [DeviceRecord] the FIRMWARE parses and
+ *    measures with. The counts-to-millimeters conversion happens on the tool
+ *    and CC16 carries millimeters, so the app never sees raw encoder counts
+ *    and could not apply a scale factor itself.
+ *  - **Slot 1** — an opaque blob the firmware stores verbatim and never
+ *    interprets. The app puts `laser_calibration.json` here. That opacity is
+ *    deliberate: [__PACKAGE_NAME__.treaddepth.vision.FieldCalibrationStore]
+ *    persists the calibration SAMPLE SET rather than the fitted curve, so
+ *    improving the fitter improves every already-calibrated unit — and if the
+ *    firmware started interpreting the blob, that decision would freeze and
+ *    the format would have to change on both sides in lockstep.
+ *
+ * Authoritative contract: `APP_INTERFACE_HANDOFF.md` in the firmware repo,
+ * with `Core/Inc/tread_sysex.h` and `Core/Inc/device_record.h` behind it.
+ */
+object ToolStorage {
+
+    // --- Commands, app -> tool ---
+
+    const val CMD_IDENTIFY = 0x01
+    const val CMD_GET = 0x10
+    const val CMD_PUT = 0x11
+
+    /*
+     * Calibration sweep. CAL_MODE(enable) suspends the tool's full-length
+     * auto-recalibration for the duration of a run; CAL_SAMPLE reads the
+     * encoder's raw accumulator.
+     *
+     * Raw counts, not millimeters. CC16 carries millimeters, which the tool
+     * produced by dividing by the very scale factor a sweep exists to
+     * measure — fitting against those would hand back whatever value was
+     * already in force and call it a calibration.
+     */
+    const val CMD_CAL_MODE = 0x20
+    const val CMD_CAL_SAMPLE = 0x21
+
+    // --- Responses, tool -> app ---
+
+    /*
+     * The original spec named these 0x81/0x90/0x91/0x9F. Those CANNOT be
+     * transmitted: each has bit 7 set, which makes it a MIDI status byte and
+     * ends the SysEx. The firmware sends (spec_value & 0x7F) | 0x40 instead.
+     * These are the values on the wire; the spec's are wrong.
+     */
+    const val RSP_IDENTIFY = 0x41
+    const val RSP_DATA = 0x50
+    const val RSP_ACK = 0x51
+    const val RSP_NACK = 0x5F
+
+    /** Same `(value and 0x7F) or 0x40` convention: 0x21 -> 0x61. */
+    const val RSP_CAL_SAMPLE = 0x61
+
+    /**
+     * Unsolicited high-resolution measurement, sent by the tool alongside
+     * CC16 on every measure-button press.
+     *
+     * CC16 is a 7-bit value at 0.25 mm per count. The encoder under it steps
+     * every 1/512 mm = 0.001953125 mm, and 0.25/128 is exactly that number —
+     * so the CC form discards seven bits of a measurement the tool already
+     * has, and a reading can sit a quarter-millimeter from the truth through
+     * rounding alone.
+     *
+     * CC16 is unchanged and still authoritative for the legacy unit. When
+     * this arrives it is simply better, and carries the same body as
+     * [RSP_CAL_SAMPLE] because it is the same information.
+     */
+    const val RSP_MEASUREMENT = 0x62
+
+    /**
+     * Unsolicited live telemetry (BrakeWise Plus), sent continuously at the
+     * tool's telemetry rate (20 per second by default): tool time in ms (u32),
+     * encoder counts (s32), depth in micrometres (s32), accelerometer and gyro
+     * (3 x u16 each, 3 septets), lens and flags (one byte each).
+     */
+    const val RSP_TELEMETRY = 0x60
+    const val TELEMETRY_BODY_BYTES = 35
+
+    const val SLOT_DEVICE_RECORD = 0
+    const val SLOT_APP_BLOB = 1
+
+    /** Largest payload a slot holds: one 4 KB sector less its 32-byte header. */
+    const val MAX_PAYLOAD_BYTES = 4064
+
+    /**
+     * How long to wait for a response.
+     *
+     * A PUT is acknowledged only after the erase and program actually
+     * complete, and a sector erase can take up to 400 ms, so this is generous
+     * on purpose. Do not tighten it to something that feels responsive.
+     */
+    const val RESPONSE_TIMEOUT_MS = 2_000L
+
+    /** Reasons the tool refused a request. */
+    enum class NackCode(val code: Int, val message: String) {
+        BAD_CRC(1, "Payload did not match its checksum"),
+        TOO_LONG(2, "Payload is larger than the tool can store"),
+        MALFORMED(3, "Message was truncated or inconsistent"),
+        UNKNOWN_SLOT(4, "No such storage slot"),
+        NO_STORAGE(5, "Tool storage did not return the data"),
+        WRITE_FAILED(6, "Tool could not complete the write"),
+        OUT_OF_RANGE(7, "Value is outside the tool's accepted range"),
+        UNSUPPORTED(8, "Tool does not support that command"),
+        BUSY(9, "Tool is busy with another storage operation");
+
+        companion object {
+            fun from(code: Int): NackCode? = entries.firstOrNull { it.code == code }
+        }
+    }
+
+    /**
+     * What the tool says it can do.
+     *
+     * [slotZeroValid] and [encoderConstantsFromFlash] are deliberately
+     * independent: a device record can be stored and readable yet REJECTED by
+     * the firmware's sanity band, leaving the compiled defaults in force. That
+     * is the difference between "not calibrated yet" and "calibration written
+     * but refused", and a technician needs to be told which one they have.
+     */
+    @JvmInline
+    value class Capabilities(val bits: Int) {
+        val storagePresent: Boolean get() = bits and 0x0001 != 0
+        val slotZeroValid: Boolean get() = bits and 0x0002 != 0
+        val slotOnePresent: Boolean get() = bits and 0x0004 != 0
+        val encoderConstantsFromFlash: Boolean get() = bits and 0x0008 != 0
+    }
+
+    /**
+     * Decoded IDENTIFY response. The body is exactly [IDENTIFY_BODY_BYTES]
+     * long; anything else is a protocol error rather than a shorter answer.
+     */
+    data class Identity(
+        val protocolVersion: Int,
+        val firmwareVersion: String,
+        val hardwareRevision: Int,
+        val capabilities: Capabilities,
+        /** 96-bit MCU unique ID as uppercase hex — the per-device key. */
+        val uid: String,
+        val slotZeroLength: Int,
+        val slotOneLength: Int,
+    ) {
+        /**
+         * Short label identifying this unit, for UI and logs.
+         *
+         * Takes the FIRST bytes, never the last. An STM32's 96-bit UID is
+         * structured, not a flat random number:
+         *
+         *  - bytes 0-3: X/Y coordinates of the die on the wafer
+         *  - byte 4: wafer number
+         *  - bytes 5-11: lot number, as ASCII
+         *
+         * Two chips from the same lot and wafer are IDENTICAL in bytes 4-11
+         * and differ only in those first four coordinates. A label taken from
+         * the end of the UID therefore reads the same on every board off one
+         * reel — which is exactly what happened, and made two distinct units
+         * look like the same device.
+         *
+         * The full [uid] remains the storage key; only the label is shortened.
+         */
+        val shortId: String get() = uid.take(8)
+    }
+
+    const val IDENTIFY_BODY_BYTES = 27
+
+    /** Slot 0's fixed layout, little-endian. Mirrors `device_record.h`. */
+    data class DeviceRecord(
+        val structVersion: Int,
+        val hardwareRevision: Int,
+        val countsPerMm: Float,
+        val fullLengthReferenceCounts: Int,
+        val unitLabel: String,
+    )
+
+    const val DEVICE_RECORD_BYTES = 36
+    /**
+     * Version 2 is the layout written since TIM3 moved from x2 to x4
+     * quadrature decoding. The bytes are unchanged — only the counting mode
+     * beneath [DeviceRecord.countsPerMm] and
+     * [DeviceRecord.fullLengthReferenceCounts] differs — and firmware
+     * migrates a stored version 1 record by doubling both. The app always
+     * WRITES version 2; it may still read a 1 back off a unit that has not
+     * been re-calibrated since.
+     */
+    const val DEVICE_RECORD_STRUCT_VERSION = 2
+    const val DEVICE_RECORD_STRUCT_VERSION_X2_DECODING = 1
+
+    // --- Requests ---
+
+    fun identifyRequest(): ByteArray = SysEx.frame(CMD_IDENTIFY)
+
+    /** Enters or leaves the tool's calibration mode. */
+    fun calModeRequest(enable: Boolean): ByteArray =
+        SysEx.frame(CMD_CAL_MODE, byteArrayOf(if (enable) 1 else 0))
+
+    fun calSampleRequest(): ByteArray = SysEx.frame(CMD_CAL_SAMPLE)
+
+    fun getRequest(slot: Int): ByteArray =
+        SysEx.frame(CMD_GET, byteArrayOf((slot and 0x7F).toByte()))
+
+    /**
+     * Builds a PUT. An empty [payload] clears the slot — there is no separate
+     * erase command.
+     *
+     * The CRC is computed over the UNPACKED payload, which is what the
+     * firmware checks after it unpacks.
+     */
+    fun putRequest(slot: Int, payload: ByteArray): ByteArray {
+        require(payload.size <= MAX_PAYLOAD_BYTES) {
+            "Payload ${payload.size} B exceeds the slot's $MAX_PAYLOAD_BYTES B"
+        }
+        val body = ByteArray(1 + 3 + 5 + SysEx.packedSize(payload.size))
+        body[0] = (slot and 0x7F).toByte()
+        SysEx.septets(payload.size, 3).copyInto(body, 1)
+        SysEx.septets(crc32(payload), 5).copyInto(body, 4)
+        SysEx.pack(payload).copyInto(body, 9)
+        return SysEx.frame(CMD_PUT, body)
+    }
+
+    /**
+     * CRC-32 as `java.util.zip.CRC32` computes it (reflected, poly
+     * 0xEDB88320). The firmware implements this one in software specifically
+     * so the two ends agree — notably NOT the STM32's hardware CRC unit, which
+     * is the non-reflected MPEG-2 variant and would not match.
+     */
+    fun crc32(payload: ByteArray): Int {
+        val crc = CRC32()
+        crc.update(payload)
+        return crc.value.toInt()
+    }
+
+    // --- Responses ---
+
+    /** A decoded response, or [Foreign] for SysEx belonging to other gear. */
+    sealed interface Response {
+        data class Identify(val identity: Identity) : Response
+
+        /** Slot contents. [payload] is empty when the slot is empty. */
+        data class Data(val slot: Int, val payload: ByteArray) : Response {
+            // Data classes compare arrays by reference; compare by content so
+            // a read-back check means what it looks like it means.
+            override fun equals(other: Any?): Boolean =
+                this === other ||
+                    (other is Data && slot == other.slot && payload.contentEquals(other.payload))
+
+            override fun hashCode(): Int = 31 * slot + payload.contentHashCode()
+        }
+
+        data class Ack(val command: Int) : Response
+
+        /**
+         * A measurement the tool pushed on its own, at full encoder
+         * resolution. Wraps the same payload as [CalSample]; the distinction
+         * is that this one was not asked for and corresponds to a button
+         * press, so it should update the depth readout.
+         */
+        data class Measurement(val sample: CalSample) : Response {
+            val depthMm: Float get() = sample.displayedMm
+        }
+
+        /**
+         * One reading of the tool's raw encoder accumulator.
+         *
+         * [rawCounts] has no absolute meaning — its origin is wherever the
+         * accumulator happened to start at boot — so only DIFFERENCES between
+         * samples in one run carry information. That is all the fit needs, and
+         * it is why a run must be abandoned rather than continued if
+         * [autoRecalSuspended] ever comes back false: the tool would have
+         * re-anchored underneath the samples already taken.
+         */
+        data class CalSample(
+            val rawCounts: Int,
+            val zeroCounts: Int,
+            val referenceCounts: Int,
+            val countsPerMm: Float,
+            /** The probe has been still long enough for the reading to mean something. */
+            val stable: Boolean,
+            /** The tool is still holding its anchor for this run. */
+            val autoRecalSuspended: Boolean,
+        ) : Response {
+            /** What the tool would be displaying for this sample, in mm. */
+            val displayedMm: Float get() = (rawCounts - zeroCounts) / countsPerMm
+        }
+
+        data class Nack(val command: Int, val code: NackCode?, val rawCode: Int) : Response {
+            val message: String
+                get() = code?.message ?: "Tool refused the request (code $rawCode)"
+        }
+
+        /** Well-formed but not ours, or ours and unintelligible. */
+        /** One live telemetry sample; [depthUm] is the depth the probe reads right now. */
+        data class Telemetry(
+            val timestampMs: Long,
+            val depthCounts: Int,
+            val depthUm: Int,
+            val lens: Int,
+            val flags: Int,
+        ) : Response {
+            val depthMm: Double get() = depthUm / 1000.0
+        }
+
+        data object Foreign : Response
+
+        data class Malformed(val reason: String) : Response
+    }
+
+    /**
+     * Decodes one complete SysEx message.
+     *
+     * A message from another manufacturer returns [Response.Foreign]: other
+     * MIDI devices may share the bus, and their traffic is not an error.
+     */
+    fun decode(message: ByteArray): Response {
+        if (!SysEx.isOurs(message)) return Response.Foreign
+        val body = SysEx.bodyOf(message)
+        return when (SysEx.commandOf(message)) {
+            RSP_IDENTIFY -> decodeIdentify(body)
+            RSP_DATA -> decodeData(body)
+            RSP_ACK -> Response.Ack(body.firstOrNull()?.toInt()?.and(0x7F) ?: -1)
+            RSP_CAL_SAMPLE -> decodeCalSample(body)
+            RSP_TELEMETRY -> decodeTelemetry(body)
+            RSP_MEASUREMENT -> when (val m = decodeCalSample(body)) {
+                is Response.CalSample -> Response.Measurement(m)
+                else -> m
+            }
+            RSP_NACK ->
+                if (body.size < 2) {
+                    Response.Malformed("NACK body was ${body.size} B, expected 2")
+                } else {
+                    val raw = body[1].toInt() and 0x7F
+                    Response.Nack(body[0].toInt() and 0x7F, NackCode.from(raw), raw)
+                }
+            else -> Response.Foreign
+        }
+    }
+
+    private fun decodeTelemetry(body: ByteArray): Response {
+        if (body.size != TELEMETRY_BODY_BYTES) {
+            return Response.Malformed(
+                "TELEMETRY body was ${body.size} B, expected $TELEMETRY_BODY_BYTES"
+            )
+        }
+        return Response.Telemetry(
+            timestampMs = SysEx.septetsToInt(body, 0, 5).toLong() and 0xFFFF_FFFFL,
+            // Two's complement in 35 bits; the low 32 are the value.
+            depthCounts = SysEx.septetsToInt(body, 5, 5),
+            depthUm = SysEx.septetsToInt(body, 10, 5),
+            lens = body[33].toInt() and 0x7F,
+            flags = body[34].toInt() and 0x7F,
+        )
+    }
+
+    private fun decodeIdentify(body: ByteArray): Response {
+        if (body.size != IDENTIFY_BODY_BYTES) {
+            return Response.Malformed(
+                "IDENTIFY body was ${body.size} B, expected $IDENTIFY_BODY_BYTES"
+            )
+        }
+        val uid = SysEx.unpack(body, 7, 14)
+            ?: return Response.Malformed("IDENTIFY carried an unreadable UID")
+        return Response.Identify(
+            Identity(
+                protocolVersion = body[0].toInt() and 0x7F,
+                firmwareVersion = "${body[1].toInt() and 0x7F}." +
+                    "${body[2].toInt() and 0x7F}.${body[3].toInt() and 0x7F}",
+                hardwareRevision = body[4].toInt() and 0x7F,
+                capabilities = Capabilities(SysEx.septetsToInt(body, 5, 2)),
+                uid = uid.joinToString("") { "%02X".format(it) },
+                slotZeroLength = SysEx.septetsToInt(body, 21, 3),
+                slotOneLength = SysEx.septetsToInt(body, 24, 3),
+            )
+        )
+    }
+
+    const val CAL_SAMPLE_BODY_BYTES = 21
+
+    private fun decodeCalSample(body: ByteArray): Response {
+        if (body.size != CAL_SAMPLE_BODY_BYTES) {
+            return Response.Malformed(
+                "CAL_SAMPLE body was ${body.size} B, expected $CAL_SAMPLE_BODY_BYTES"
+            )
+        }
+        val flags = body[20].toInt() and 0x7F
+        return Response.CalSample(
+            // Signed values ride as two's-complement u32 across five septets;
+            // septetsToInt already returns the Int bit pattern, so the sign
+            // comes back on its own.
+            rawCounts = SysEx.septetsToInt(body, 0, 5),
+            zeroCounts = SysEx.septetsToInt(body, 5, 5),
+            referenceCounts = SysEx.septetsToInt(body, 10, 5),
+            countsPerMm = Float.fromBits(SysEx.septetsToInt(body, 15, 5)),
+            stable = flags and 0x01 != 0,
+            autoRecalSuspended = flags and 0x02 != 0,
+        )
+    }
+
+    private fun decodeData(body: ByteArray): Response {
+        if (body.size < 9) return Response.Malformed("DATA body was ${body.size} B, expected >= 9")
+        val slot = body[0].toInt() and 0x7F
+        val declaredLength = SysEx.septetsToInt(body, 1, 3)
+        val declaredCrc = SysEx.septetsToInt(body, 4, 5)
+        if (declaredLength == 0) return Response.Data(slot, ByteArray(0))
+        if (declaredLength > MAX_PAYLOAD_BYTES) {
+            return Response.Malformed("DATA declared $declaredLength B, over the slot size")
+        }
+        val payload = SysEx.unpack(body, 9, body.size - 9)
+            ?: return Response.Malformed("DATA payload was not valid packed data")
+        if (payload.size < declaredLength) {
+            return Response.Malformed(
+                "DATA carried ${payload.size} B but declared $declaredLength"
+            )
+        }
+        // Packing rounds up to whole groups, so trailing bytes are expected.
+        val exact = payload.copyOf(declaredLength)
+        if (crc32(exact) != declaredCrc) {
+            return Response.Malformed("DATA failed its checksum — slot contents unreliable")
+        }
+        return Response.Data(slot, exact)
+    }
+
+    // --- Slot 0 record ---
+
+    fun encodeDeviceRecord(record: DeviceRecord): ByteArray {
+        val out = ByteArray(DEVICE_RECORD_BYTES)
+        writeShort(out, 0, record.structVersion)
+        writeShort(out, 2, record.hardwareRevision)
+        writeInt(out, 4, record.countsPerMm.toRawBits())
+        writeInt(out, 8, record.fullLengthReferenceCounts)
+        val label = record.unitLabel.encodeToByteArray().take(16)
+        label.forEachIndexed { i, b -> out[12 + i] = b }
+        return out
+    }
+
+    /**
+     * Decodes slot 0, or null if it is too short to be a record.
+     *
+     * [DeviceRecord.unitLabel] is a fixed 16-byte field that is not required
+     * to be NUL-terminated, so it is trimmed at the first NUL.
+     */
+    fun decodeDeviceRecord(payload: ByteArray): DeviceRecord? {
+        if (payload.size < DEVICE_RECORD_BYTES) return null
+        val labelBytes = payload.copyOfRange(12, 28)
+        val end = labelBytes.indexOfFirst { it == 0.toByte() }.let { if (it < 0) 16 else it }
+        return DeviceRecord(
+            structVersion = readShort(payload, 0),
+            hardwareRevision = readShort(payload, 2),
+            countsPerMm = Float.fromBits(readInt(payload, 4)),
+            fullLengthReferenceCounts = readInt(payload, 8),
+            unitLabel = String(labelBytes, 0, end, Charsets.US_ASCII),
+        )
+    }
+
+    private fun writeShort(out: ByteArray, at: Int, value: Int) {
+        out[at] = (value and 0xFF).toByte()
+        out[at + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    private fun writeInt(out: ByteArray, at: Int, value: Int) {
+        for (i in 0 until 4) out[at + i] = ((value ushr (8 * i)) and 0xFF).toByte()
+    }
+
+    private fun readShort(data: ByteArray, at: Int): Int =
+        (data[at].toInt() and 0xFF) or ((data[at + 1].toInt() and 0xFF) shl 8)
+
+    private fun readInt(data: ByteArray, at: Int): Int {
+        var value = 0
+        for (i in 0 until 4) value = value or ((data[at + i].toInt() and 0xFF) shl (8 * i))
+        return value
+    }
+}
+

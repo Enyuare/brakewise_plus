@@ -1,0 +1,104 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+/**
+ * CAD-nominal two-laser geometry, taken verbatim from LASER_DEPTH_CAD_HANDOFF.md
+ * (Onshape "Borescope Fixture" / "clam shell assembly", measured via API).
+ *
+ * These are THEORETICAL values. Per the handoff they must not be trusted as
+ * production calibration: laser bore clearance allows ±1.9 deg of beam tilt
+ * per laser as glued, camera roll is mechanically unconstrained, and the
+ * camera's axial position carries ±1.5 mm of uncertainty. [LaserCalibration]
+ * holds the per-device empirical corrections; this class is the physical
+ * model those corrections are anchored to.
+ *
+ * Coordinate convention (handoff): origin at the camera optical center,
+ * +X image-right (assumed roll), +Y image-down, +Z toward the target, mm.
+ *
+ * Both rays lie exactly in the Y=0 plane and CROSS at [crossoverZMm]:
+ * for Z beyond the crossover the spot on the image LEFT comes from the
+ * RIGHT-mounted laser and vice versa. There is NO designed vertical offset
+ * between the beams — any observed vertical separation is build tolerance
+ * and must not be used for identity without per-device calibration.
+ */
+data class LaserGeometry(
+    /** Per-laser lateral baseline |X| of the emitter, mm. */
+    val baselineMm: Double,
+    /** Laser aperture Z offset forward of the camera origin, mm. */
+    val laserZOffsetMm: Double,
+    /** tan of the per-laser inward convergence angle (15 deg nominal). */
+    val tanTheta: Double,
+) {
+
+    /** K = b + z0*tan(theta); the numerator constant of every inverse form, mm. */
+    val kMm: Double = baselineMm + laserZOffsetMm * tanTheta
+
+    /** Depth at which the two beams intersect exactly (X_left(Z) = 0). */
+    val crossoverZMm: Double = kMm / tanTheta
+
+    /**
+     * Physical X of the LEFT-mounted laser's beam center on a plane at depth
+     * [zMm]: X_left(Z) = T*Z - K. Positive (image-right side) beyond the
+     * crossover. The right-mounted laser is the exact mirror: -X_left(Z).
+     */
+    fun leftBeamXMm(zMm: Double): Double = tanTheta * zMm - kMm
+
+    fun rightBeamXMm(zMm: Double): Double = -leftBeamXMm(zMm)
+
+    /** Projected pixel u of the left-mounted laser's spot: u = A + B/Z. */
+    fun leftSpotU(zMm: Double, intrinsics: CameraIntrinsics): Double =
+        intrinsics.cx + intrinsics.fx * (tanTheta - kMm / zMm)
+
+    fun rightSpotU(zMm: Double, intrinsics: CameraIntrinsics): Double =
+        intrinsics.cx - intrinsics.fx * (tanTheta - kMm / zMm)
+
+    /**
+     * Unsigned pixel gap between the two spots at depth [zMm]:
+     * g(Z) = |2*fx*T - 2*fx*K/Z|. Beyond the crossover this equals
+     * 2*fx*T - 2*fx*K/Z (positive, increasing with Z, asymptote 2*fx*T).
+     */
+    fun gapPx(zMm: Double, intrinsics: CameraIntrinsics): Double =
+        kotlin.math.abs(2 * intrinsics.fx * (tanTheta - kMm / zMm))
+
+    /**
+     * Depth from the unsigned spot gap, valid only for targets known to be
+     * BEYOND the crossover (Z > [crossoverZMm]): Z = 2*fx*K / (2*fx*T - g).
+     * Returns null when the gap is at or past the asymptote (g >= 2*fx*T),
+     * which no finite depth produces.
+     *
+     * This is the roll-, translation- and cx/cy-invariant observable — the
+     * preferred depth form per the handoff.
+     */
+    fun zFromGapPx(gapPx: Double, intrinsics: CameraIntrinsics): Double? {
+        val denom = 2 * intrinsics.fx * tanTheta - gapPx
+        if (denom <= 0.0) return null
+        return 2 * intrinsics.fx * kMm / denom
+    }
+
+    /** Depth from the left-mounted laser's spot u alone (needs cx + roll). */
+    fun zFromLeftSpotU(u: Double, intrinsics: CameraIntrinsics): Double? {
+        val denom = intrinsics.cx + intrinsics.fx * tanTheta - u
+        if (denom <= 0.0) return null
+        return intrinsics.fx * kMm / denom
+    }
+
+    /** Depth from the right-mounted laser's spot u alone. */
+    fun zFromRightSpotU(u: Double, intrinsics: CameraIntrinsics): Double? {
+        val denom = u - intrinsics.cx + intrinsics.fx * tanTheta
+        if (denom <= 0.0) return null
+        return intrinsics.fx * kMm / denom
+    }
+
+    /** Depth sensitivity dZ/dg at depth [zMm], mm per pixel of gap error. */
+    fun depthPerGapPixel(zMm: Double, intrinsics: CameraIntrinsics): Double =
+        zMm * zMm / (2 * intrinsics.fx * kMm)
+
+    companion object {
+        /** Exact CAD values from the handoff (verified against the raw rays). */
+        val CAD_NOMINAL = LaserGeometry(
+            baselineMm = 12.8000385,
+            laserZOffsetMm = 2.7103693,
+            tanTheta = 0.2679491924,
+        )
+    }
+}
+

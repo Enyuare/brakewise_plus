@@ -1,0 +1,531 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/**
+ * Field calibration of the laser depth curve â€” the customer-run equivalent of
+ * the bench fits in [LaserCalibration]'s companion.
+ *
+ * ## Why this exists
+ *
+ * Every bench fit so far was invalidated by the RIG, not the optics. Dataset 6
+ * and dataset 7 share a lens, a pair of lasers and a camera, yet the dataset-6
+ * fit reads 15-21 mm out on the test stand, because standoff was measured from
+ * a face about 17.5 mm further back. That lands almost entirely in the model's
+ * `C` term. A customer who mounts, services or re-seats a head is doing the
+ * same thing, so a shipped constant cannot be right for them and no amount of
+ * factory care fixes it.
+ *
+ * ## What the numbers say (measured, dataset 6 as the customer proxy)
+ *
+ * Applying the shipped stand fit to that rig gives a depth RMSE of 18.04 mm.
+ * From there:
+ *
+ *  - **One capture, datum only** ([Mode.DATUM_ONLY]): held-out RMSE 2.18 mm.
+ *    Extra captures barely help (2.07 mm at five), because what is left is the
+ *    curve's own shape error, not noise.
+ *  - **Full curve refit** ([Mode.FULL_CURVE]) with the guardrails below:
+ *    1.73 mm at three captures falling to 1.24 mm at twenty, worst held-out
+ *    miss 6-9 mm.
+ *
+ * Both beat the shipped fit's own 1.79 mm leave-one-out on its own rig, so a
+ * customer calibration is not a downgrade from the factory number.
+ *
+ * ## What actually goes wrong, in order of severity
+ *
+ * **Mis-paired captures dominate everything else.** A frame where a broad
+ * reflection out-blooms a real spot (dataset 6's 25 mm and both 130 mm
+ * captures) lands 30-500 mm off the curve, and one of them is enough to drag a
+ * fit built on forty good ones. Screening them out is the single highest-value
+ * guardrail here, which is why it happens before any fit is attempted.
+ *
+ * **An unconstrained three-parameter fit can invent a curve.** From a handful
+ * of points it will happily produce something that threads them and is absurd
+ * everywhere else; measured worst held-out misses ran to tens of metres. Three
+ * cheap constraints remove that: the samples must span [MIN_SPAN_MM], the
+ * fitted `P` and `Q` must stay within [PQ_TOLERANCE] of the factory curve
+ * (same optics and baseline, so they have no business moving far), and the fit
+ * must beat datum-only on held-out error or it is not used. With those in
+ * place the worst held-out miss over 400 random draws fell from 5.4e4 mm to
+ * 9 mm.
+ *
+ * **The fit objective matters least of the three.** [FitObjective.DEPTH] is
+ * used because depth in millimeters is what a reading is judged by, and on
+ * screened data it beats a pixel-scored fit modestly and consistently
+ * (in-sample 1.30 mm vs 1.69 mm; held-out 1.12 mm vs 1.34 mm at thirty
+ * captures). Its larger benefit is that it cannot silently fit uninvertible
+ * data â€” see [FitObjective.DEPTH] â€” so a mis-pair that survives screening
+ * makes the full fit throw, and this class falls back to datum-only rather
+ * than shipping a curve pinned to the edge of its own search.
+ */
+object FieldCalibrator {
+
+    /** Fewest samples that can support a full three-parameter refit. */
+    const val MIN_FULL_SAMPLES = 6
+
+    /** Samples at which the full refit is comfortably better than datum-only. */
+    const val RECOMMENDED_SAMPLES = 10
+
+    /** Depth span the samples must cover before a full refit is trusted, mm. */
+    const val MIN_SPAN_MM = 40.0
+
+    /** How far fitted P and Q may drift from the factory curve, as a fraction. */
+    /**
+     * How far a full refit's P and Q may sit from the factory curve.
+     *
+     * Was 0.25. That encoded an assumption -- every unit resembles the
+     * factory curve to within 25% -- which unit 33005400 disproves: its
+     * fitted P is 209% from FITTED_STAND_NEAR and 246% from the closest
+     * preset (DATASET2), because its beams cross at 41.9 mm where the
+     * presets cross at 42.6-66.7 mm. Measured 2026-09-24 across 48 labelled
+     * captures spanning 15-92 mm.
+     *
+     * The consequence was silent and expensive: EVERY combination of samples
+     * and factory curve was rejected here and fell back to datum-only, so the
+     * tool reported 41.2 mm at a true 30.4 mm while the calibration screen
+     * showed a stored calibration. A bound meant to catch a bad fit was
+     * instead rejecting the only good one.
+     *
+     * 3.0 still refuses a fit that is orders out, but it is deliberately no
+     * longer the real gate. That job belongs to the leave-one-out comparison
+     * below, which keeps the full refit only when it PREDICTS HELD-OUT
+     * CAPTURES BETTER than simply moving the datum -- direct evidence, where
+     * this is only a prior about how alike two assemblies ought to be.
+     */
+    const val PQ_TOLERANCE = 3.0
+
+    /**
+     * Held-out RMSE above which a fit is reported as poor. Not a refusal: the
+     * customer is told the number and can add captures. It sits just above the
+     * shipped fit's own 2.15 mm so a normal field fit never trips it.
+     */
+    const val POOR_FIT_RMSE_MM = 4.0
+
+    /**
+     * Residual beyond which a capture is treated as a mis-pair rather than as
+     * shape error, mm. See the outlier screen in [fit] for why it is this high.
+     */
+    const val OUTLIER_FLOOR_MM = 10.0
+
+    /** Range the datum term is searched over, mm â€” wide enough for a re-mount. */
+    /**
+     * Range searched for the curve's datum term.
+     *
+     * Was -10.0..40.0. Unit 33005400 fits at C = -26, outside it, so the
+     * solver could not reach its own optimum however good the samples were.
+     * C is a fitted offset in the gap model, not a physical standoff, and
+     * nothing constrains it to be small or positive.
+     */
+    val C_SEARCH_MM = -40.0..40.0
+
+    /**
+     * A labelled capture: the measured standoff plus the two spot centroids, in
+     * the pixels of the frame they were measured on.
+     *
+     * The frame size travels with the sample because the fit is built AT the
+     * capture resolution rather than converted to 640x480 first. Converting
+     * would need the horizontal crop undone as well as the scale (the 4:3 modes
+     * are a centered crop of the native 16:9 frame, see
+     * [CameraIntrinsics.croppedAndScaledTo]), and getting that wrong silently
+     * corrupts the per-spot models. Fitting natively makes the conversion the
+     * estimator's problem, which it already solves by height.
+     */
+    data class Sample(
+        val distanceMm: Double,
+        val leftU: Double,
+        val leftV: Double,
+        val rightU: Double,
+        val rightV: Double,
+        val frameWidthPx: Int,
+        val frameHeightPx: Int,
+    ) {
+        val point: CalibrationPoint
+            get() = CalibrationPoint(distanceMm, leftU, leftV, rightU, rightV)
+
+        val separationPx: Double get() = hypot(rightU - leftU, rightV - leftV)
+    }
+
+    enum class Mode {
+        /**
+         * Only the datum term `C` is solved; `P` and `Q` stay as the factory
+         * fitted them. One capture is enough, and because `C` enters the model
+         * additively this can only ever shift the curve, never deform it â€” so
+         * it cannot fail catastrophically.
+         */
+        DATUM_ONLY,
+
+        /** All three of `P`, `Q` and `C` are re-solved from the samples. */
+        FULL_CURVE,
+    }
+
+    sealed interface Outcome {
+        data class Accepted(
+            val calibration: LaserCalibration,
+            val mode: Mode,
+            val inSampleRmseMm: Double,
+            val heldOutRmseMm: Double,
+            val usedSamples: List<Sample>,
+            val discardedSamples: List<Pair<Sample, String>>,
+            val notes: List<String>,
+        ) : Outcome {
+            val isPoor: Boolean get() = heldOutRmseMm > POOR_FIT_RMSE_MM
+        }
+
+        data class Rejected(val reason: String) : Outcome
+    }
+
+    /**
+     * Fits [samples] into a usable calibration, or explains why it cannot.
+     *
+     * [factory] supplies the P/Q the datum-only mode keeps and the sanity
+     * bounds the full refit is held to â€” normally
+     * [LaserCalibration.FITTED_STAND_640x480].
+     */
+    fun fit(samples: List<Sample>, factory: LaserCalibration): Outcome {
+        val discarded = mutableListOf<Pair<Sample, String>>()
+        val notes = mutableListOf<String>()
+
+        var usable = samples.filter { s ->
+            when {
+                !s.distanceMm.isFinite() || s.distanceMm <= 0.0 -> {
+                    discarded += s to "standoff must be a positive number"
+                    false
+                }
+                s.frameHeightPx <= 0 || s.frameWidthPx <= 0 -> {
+                    discarded += s to "capture has no frame size"
+                    false
+                }
+                !s.leftU.isFinite() || !s.rightU.isFinite() -> {
+                    discarded += s to "spot centroid is not finite"
+                    false
+                }
+                else -> true
+            }
+        }
+        if (usable.isEmpty()) return Outcome.Rejected("No usable captures.")
+
+        val sizes = usable.map { it.frameWidthPx to it.frameHeightPx }.distinct()
+        if (sizes.size > 1) {
+            // Mixing resolutions is recoverable in principle but the per-spot
+            // models make it a crop problem, so refuse rather than quietly fit
+            // something that only looks right in du.
+            val listed = sizes.joinToString { "${it.first}x${it.second}" }
+            return Outcome.Rejected(
+                "Captures are a mix of frame sizes ($listed). " +
+                    "Recalibrate without changing resolution.",
+            )
+        }
+        val (refW, refH) = sizes.single()
+
+        // Outlier screen. The bench sets show why this is not optional: a
+        // mis-paired frame (dataset 6's 25 mm and 130 mm captures, where a
+        // broad reflection out-blooms a real spot) sits 30-500 mm off the curve
+        // and, unscreened, drags the whole fit. Screen against the datum-
+        // corrected factory curve, which is robust because it cannot deform.
+        val screenC = solveDatum(usable.map { it.point }, factory, refH)
+        if (screenC != null) {
+            // gapC only; the factory's reference dimensions must stay, because
+            // gapP and gapQ are expressed in ITS reference pixels and
+            // zFromObservable rescales each frame into them.
+            val screen = factory.copy(gapC = screenC)
+            val residuals = usable.mapNotNull { s ->
+                depthOf(screen, s)?.let { s to abs(it - s.distanceMm) }
+            }
+            if (residuals.size >= 4) {
+                val median = residuals.map { it.second }.sorted()[residuals.size / 2]
+                // The floor matters more than the multiplier. This screen is
+                // meant to catch MIS-PAIRS, which sit 30-500 mm off, not the
+                // curve's own shape error, which swings +-6.5 mm across
+                // dataset 6 even after the datum is corrected. A 5 mm floor
+                // throws away legitimate points at both ends of the range; a
+                // 10 mm one is still ~5x the shipped fit's RMSE, so nothing
+                // beyond it is explicable as shape error.
+                val limit = max(4.0 * median, OUTLIER_FLOOR_MM)
+                val kept = mutableListOf<Sample>()
+                for (s in usable) {
+                    val r = residuals.firstOrNull { it.first === s }?.second
+                    when {
+                        r == null ->
+                            discarded += s to "no physical depth on the reference curve"
+                        r > limit ->
+                            discarded += s to (
+                                "%.1f mm off the trend (limit %.1f) â€” likely a mis-paired frame"
+                                    .format(r, limit)
+                                )
+                        else -> kept += s
+                    }
+                }
+                if (kept.isNotEmpty()) usable = kept
+            }
+        }
+        if (discarded.isNotEmpty()) {
+            notes += "${discarded.size} capture(s) discarded as outliers."
+        }
+
+        val points = usable.map { it.point }
+        val span = points.maxOf { it.distanceMm } - points.minOf { it.distanceMm }
+
+        // Decide the mode from what the samples can actually support.
+        val canFull = usable.size >= MIN_FULL_SAMPLES && span >= MIN_SPAN_MM
+        if (!canFull) {
+            notes += if (usable.size < MIN_FULL_SAMPLES) {
+                "Datum-only: $MIN_FULL_SAMPLES captures needed for a full curve fit " +
+                    "(have ${usable.size})."
+            } else {
+                "Datum-only: captures span %.0f mm, %.0f mm needed for a full curve fit."
+                    .format(span, MIN_SPAN_MM)
+            }
+            return acceptDatumOnly(usable, factory, refH, discarded, notes)
+        }
+
+        val full = fitFullCurve(points, refW, refH, factory)
+        if (full == null) {
+            notes += "Full curve fit did not converge; datum-only used instead."
+            return acceptDatumOnly(usable, factory, refH, discarded, notes)
+        }
+
+        /*
+         * The factory bounds are ADVISORY, not a veto.
+         *
+         * They used to reject the refit outright, on the prior that any real
+         * unit resembles the factory curve to within PQ_TOLERANCE. Unit
+         * 33005400 disproves it: its beams cross at 41.9 mm against 42.6-66.7
+         * for the presets, and its fitted P/Q land 200-400% away. Measured
+         * 2026-09-24 over 48 labelled captures spanning 15-92 mm, EVERY
+         * combination of sample set and factory curve was vetoed here and
+         * fell back to datum-only -- so the tool read 41.2 mm at a true
+         * 30.4 mm while the calibration screen reported a stored calibration.
+         * A guard meant to catch a bad fit was rejecting the only good one.
+         *
+         * The decision is now made by the leave-one-out comparison below,
+         * which keeps the refit only when it predicts HELD-OUT captures
+         * better than moving the datum. That is direct evidence about this
+         * unit; the bounds are a prior about how alike two assemblies ought
+         * to be, and the evidence wins. A genuinely bad refit still loses,
+         * because it will predict held-out captures worse.
+         *
+         * The note is still emitted so a large departure is visible on the
+         * calibration screen rather than silent.
+         */
+        withinFactoryBounds(full, factory, notes)
+
+        val fullHeldOut = heldOutRmse(usable) { pts ->
+            fitFullCurve(pts, refW, refH, factory)
+        }
+        val datumHeldOut = heldOutRmse(usable) { pts -> datumCurve(pts, factory, refH) }
+
+        // The full refit is only worth its extra freedom if it demonstrably
+        // predicts held-out captures better than simply moving the datum.
+        if (fullHeldOut == null || (datumHeldOut != null && datumHeldOut <= fullHeldOut)) {
+            notes += if (datumHeldOut != null && fullHeldOut != null) {
+                "Datum-only predicts held-out captures better (%.2f mm vs %.2f mm); using it."
+                    .format(datumHeldOut, fullHeldOut)
+            } else {
+                "Full curve fit did not validate; datum-only used instead."
+            }
+            return acceptDatumOnly(usable, factory, refH, discarded, notes)
+        }
+
+        if (usable.size < RECOMMENDED_SAMPLES) {
+            notes += "Fit will tighten with $RECOMMENDED_SAMPLES or more captures."
+        }
+        val finished = finish(full, usable, fullHeldOut, points)
+        return Outcome.Accepted(
+            calibration = finished,
+            mode = Mode.FULL_CURVE,
+            inSampleRmseMm = inSampleRmse(finished, usable),
+            heldOutRmseMm = fullHeldOut,
+            usedSamples = usable,
+            discardedSamples = discarded,
+            notes = notes,
+        )
+    }
+
+    private fun fitFullCurve(
+        points: List<CalibrationPoint>,
+        refW: Int,
+        refH: Int,
+        factory: LaserCalibration,
+    ): LaserCalibration? = runCatching {
+        LaserCalibration.fitGapModel(
+            points = points,
+            referenceWidthPx = refW,
+            referenceHeightPx = refH,
+            observable = factory.observable,
+            objective = FitObjective.DEPTH,
+            cSearchMm = C_SEARCH_MM,
+        )
+    }.getOrNull()
+
+    private fun acceptDatumOnly(
+        usable: List<Sample>,
+        factory: LaserCalibration,
+        refH: Int,
+        discarded: List<Pair<Sample, String>>,
+        notes: List<String>,
+    ): Outcome {
+        val points = usable.map { it.point }
+        val base = datumCurve(points, factory, refH)
+            ?: return Outcome.Rejected(
+                "None of the captures invert to a physical depth on the factory curve. " +
+                    "Check that both laser spots are visible and the standoffs are correct.",
+            )
+        val held = heldOutRmse(usable) { pts -> datumCurve(pts, factory, refH) }
+            ?: inSampleRmse(base, usable)
+        val finished = finish(base, usable, held, points)
+        return Outcome.Accepted(
+            calibration = finished,
+            mode = Mode.DATUM_ONLY,
+            inSampleRmseMm = inSampleRmse(finished, usable),
+            heldOutRmseMm = held,
+            usedSamples = usable,
+            discardedSamples = discarded,
+            notes = notes,
+        )
+    }
+
+    /**
+     * Stamps provenance, the honest uncertainty term and a trusted range onto a
+     * fitted curve.
+     *
+     * The range is the measured span padded by the fit's own held-out error,
+     * the same rule the bench fits use. It is deliberately NOT the fractional
+     * 0.8x/1.25x pad [LaserCalibration.fitGapModel] applies: a positive bias
+     * pushes out-of-range targets INTO a fractional window (dataset 5's true
+     * 15 mm reads 57.8 mm and sails through a 55-139 mm gate), so the padding
+     * has to be tied to demonstrated error rather than to the numbers
+     * themselves.
+     */
+    private fun finish(
+        fitted: LaserCalibration,
+        usable: List<Sample>,
+        heldOutRmseMm: Double,
+        points: List<CalibrationPoint>,
+    ): LaserCalibration {
+        val pad = max(heldOutRmseMm, 1.0)
+        val lo = points.minOf { it.distanceMm }
+        val hi = points.maxOf { it.distanceMm }
+        return fitted.copy(
+            minZMm = lo - pad,
+            maxZMm = hi + pad,
+            calibrated = true,
+            modelRmseMm = heldOutRmseMm,
+            source = "field calibration, ${usable.size} captures " +
+                "(%.0f-%.0f mm, held-out RMSE %.2f mm)".format(lo, hi, heldOutRmseMm),
+        )
+    }
+
+    /**
+     * The factory curve with only its datum term re-solved.
+     *
+     * The reference dimensions are deliberately left as the factory's. P and Q
+     * are in reference pixels and scale with reference HEIGHT, so restating the
+     * reference as the capture size while keeping 640x480-scale P and Q would
+     * silently apply a 1.5x error to every measurement â€” exactly the trap
+     * [LaserCalibration.toReferencePx] documents.
+     */
+    private fun datumCurve(
+        points: List<CalibrationPoint>,
+        factory: LaserCalibration,
+        refH: Int,
+    ): LaserCalibration? = solveDatum(points, factory, refH)?.let {
+        factory.copy(gapC = it, calibrated = true)
+    }
+
+    /**
+     * Solves the datum term alone: with P and Q held, `Z = C + Q/(du - P)` is
+     * additive in C, so the best C is just the mean offset between the measured
+     * standoffs and what the uncorrected curve reports.
+     */
+    private fun solveDatum(
+        points: List<CalibrationPoint>,
+        factory: LaserCalibration,
+        frameHeightPx: Int,
+    ): Double? {
+        val zeroed = factory.copy(gapC = 0.0)
+        val offsets = points.mapNotNull { p ->
+            val du = p.observed(
+                factory.observable,
+                LaserCalibration.IDENTITY_MIN_DV_REF_FRACTION * factory.referenceHeightPx,
+            )
+            zeroed.zFromObservable(du, frameHeightPx)?.let { p.distanceMm - it }
+        }
+        return if (offsets.isEmpty()) null else offsets.average()
+    }
+
+    /**
+     * Whether a full refit stayed close enough to the factory curve to believe.
+     *
+     * P and Q are in REFERENCE pixels, so a fit built at the capture resolution
+     * cannot be compared with a 640x480 factory constant term-by-term: both
+     * scale with reference height (du scales with it, and Q/(du-P) has to stay
+     * in millimeters, so Q does too). The factory pair is scaled into the fit's
+     * frame before the comparison â€” without this a correct 1280x720 fit looks
+     * 50% off and is thrown away every time.
+     */
+    private fun withinFactoryBounds(
+        fit: LaserCalibration,
+        factory: LaserCalibration,
+        notes: MutableList<String>?,
+    ): Boolean {
+        val k = fit.referenceHeightPx.toDouble() / factory.referenceHeightPx
+        val expectedP = factory.gapP * k
+        val expectedQ = factory.gapQ * k
+        val dp = abs(fit.gapP - expectedP) / abs(expectedP)
+        val dq = abs(fit.gapQ - expectedQ) / abs(expectedQ)
+        if (dp > PQ_TOLERANCE) {
+            notes?.add(
+                "Fitted P moved %.0f%% from factory (limit %.0f%%)."
+                    .format(dp * 100, PQ_TOLERANCE * 100),
+            )
+            return false
+        }
+        if (dq > PQ_TOLERANCE) {
+            notes?.add(
+                "Fitted Q moved %.0f%% from factory (limit %.0f%%)."
+                    .format(dq * 100, PQ_TOLERANCE * 100),
+            )
+            return false
+        }
+        if (fit.gapC !in C_SEARCH_MM) {
+            notes?.add("Fitted datum %.1f mm is outside the searched range.".format(fit.gapC))
+            return false
+        }
+        return true
+    }
+
+    /** Leave-one-out RMSE, the only honest accuracy number from few points. */
+    private fun heldOutRmse(
+        usable: List<Sample>,
+        fitter: (List<CalibrationPoint>) -> LaserCalibration?,
+    ): Double? {
+        if (usable.size < 2) return null
+        val errors = mutableListOf<Double>()
+        for (i in usable.indices) {
+            val train = usable.filterIndexed { j, _ -> j != i }.map { it.point }
+            val cal = fitter(train) ?: continue
+            val z = depthOf(cal, usable[i]) ?: continue
+            errors += z - usable[i].distanceMm
+        }
+        return if (errors.size < 2) null else rmse(errors)
+    }
+
+    private fun inSampleRmse(cal: LaserCalibration, usable: List<Sample>): Double =
+        rmse(usable.mapNotNull { s -> depthOf(cal, s)?.minus(s.distanceMm) })
+
+    private fun depthOf(cal: LaserCalibration, s: Sample): Double? {
+        val du = s.point.observed(
+            cal.observable,
+            LaserCalibration.IDENTITY_MIN_DV_REF_FRACTION * cal.referenceHeightPx,
+        )
+        return cal.zFromObservable(du, s.frameHeightPx)
+    }
+
+    private fun rmse(errors: List<Double>): Double =
+        if (errors.isEmpty()) Double.NaN else sqrt(errors.sumOf { it * it } / errors.size)
+}
+
+
