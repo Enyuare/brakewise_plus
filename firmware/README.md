@@ -5,35 +5,16 @@ Firmware for the BrakeWise Plus board (STM32H7S3V8T6). Two USB cameras
 host, and streamed to a phone, tablet or computer over USB_FS, which is one
 composite device:
 
-- **USB network (CDC-NCM):** the board is `192.168.7.1` and serves video
-  and pictures over HTTP to the BrakeWise apps only — MJPEG at `/stream`,
-  full-resolution still with `/still`, then `/capture.jpg`. As of firmware
-  3.6.0 there is no browser viewer page, and every request must carry the
-  app key header (see [Apps only](#apps-only-no-browser-viewing)).
-- **USB MIDI "Break Tread Tool":** buttons, depth, LEDs and camera
+- **USB network (CDC-NCM):** the board is `192.168.7.1`; open
+  `http://192.168.7.1/` for the live view. MJPEG at `/stream`,
+  full-resolution still with `/still`, then `/capture.jpg`.
+- **USB MIDI "Break Tread Tool":** buttons, depth, IMU, LEDs and camera
   select, compatible with the Break Tread Tool app protocol. **BTN1 records
   a tread-depth measurement** (0.01 mm in SysEx `0x62`, 0.25 mm in CC16).
 
 App-side protocol: [`APP_INTERFACE_BRAKEWISE_PLUS.md`](APP_INTERFACE_BRAKEWISE_PLUS.md).
 
-## Apps only (no browser viewing)
-
-The tool is meant to be used from the BrakeWise apps, not from a web
-browser. From firmware 3.6.0:
-
-- There is **no viewer page** at `/` — it is compiled out of the build.
-- Every HTTP request must carry the header
-  `X-BrakeWise-Key: <key>` (the key is `HTTP_APP_KEY` in
-  `Appli/App/Src/net_app.c`, and the matching value is built into the
-  Android and iPhone apps). A request without it gets `403 Forbidden`, so
-  the tool cannot be viewed by typing the address into a browser.
-
-This keeps casual users in the apps; it is **not** a security boundary,
-because the key ships inside the apps. For bench work you can bring the
-browser page back by setting `HTTP_VIEWER_PAGE` to `1` and
-`HTTP_REQUIRE_APP_KEY` to `0` at the top of `net_app.c`, then rebuilding.
-
-### Ethernet over USB (how the video reaches the apps)
+## Ethernet over USB (how the video reaches the phone/computer)
 
 The board's USB port presents itself as a USB Ethernet adapter (CDC-NCM),
 so the host sees a new wired network connection with no driver to install.
@@ -42,21 +23,22 @@ so the host sees a new wired network connection with no driver to install.
 2. The board runs a DHCP server and hands the host `192.168.7.2`
    (`.3`/`.4` for further hosts). The board itself is **`192.168.7.1`**
    (also `http://brakewise.usb` via its DNS server).
-3. The app opens the endpoints below, sending the app key on every request.
+3. Open `http://192.168.7.1/` in any browser for the live view, camera
+   buttons, LED sliders and status.
+4. Apps and tools can use the raw endpoints like any IP camera, e.g.
+   `http://192.168.7.1/stream` in VLC, OpenCV or ffmpeg.
 
 | Endpoint | Purpose |
 |---|---|
+| `/` | Viewer page |
 | `/stream` | Live MJPEG (`multipart/x-mixed-replace`) |
 | `/snapshot.jpg` | Latest frame |
 | `/still` | Take a full-resolution still (`202`; `503` while one is in progress) |
 | `/capture.jpg` | The last still |
-| `/status.json` | Camera, depth, LED state, last BTN1 measurement |
-| `/tread.events` | Live tread depth + button-press feed (server-sent events) |
+| `/status.json` | Camera, depth, IMU, LED state, last BTN1 measurement |
 | `/camera?front` / `/camera?side` | Select camera |
 | `/led?ch=1\|2\|ext&v=0..100` | Illumination |
-| `/button?action=1..3` | Answer the tool-button prompt |
 
-Every request needs the `X-BrakeWise-Key` header; `/` returns `404`.
 The same cable also carries the USB MIDI "Break Tread Tool" interface.
 
 ### Host support
@@ -86,11 +68,9 @@ The same cable also carries the USB MIDI "Break Tread Tool" interface.
 
 1. Plug into a laptop: a new network adapter with a `192.168.7.x` address
    should appear (proves the USB Ethernet side).
-2. Check the HTTP side with the app key, e.g.
-   `curl -H "X-BrakeWise-Key: <key>" http://192.168.7.1/status.json`.
-   Without the header the tool answers `403`.
-3. Connect a camera and open the app (or
-   `curl -H "X-BrakeWise-Key: <key>" http://192.168.7.1/snapshot.jpg`).
+2. Open `http://192.168.7.1/`: the "NO CAMERA" image shows even before a
+   camera works.
+3. Connect a camera and check the live view.
 4. Repeat on the target Android tablet.
 
 ## Layout
@@ -115,18 +95,14 @@ builds everything, `F5` flashes Boot + Appli and debugs. Or from a shell:
 ```
 cmake --preset Debug && cmake --build --preset Debug
 cp ExtMemLoader/build/BrakeWise_Plus_ExtMemLoader.elf ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr
-STM32_Programmer_CLI -c port=SWD mode=UR freq=100 -w Boot/build/BrakeWise_Plus_Boot.elf -v
-STM32_Programmer_CLI -c port=SWD mode=UR freq=100 -el ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr -w Appli/build/BrakeWise_Plus_Appli.elf -v -rst
+STM32_Programmer_CLI -c port=SWD mode=UR -w Boot/build/BrakeWise_Plus_Boot.elf -v
+STM32_Programmer_CLI -c port=SWD mode=UR -el ExtMemLoader/BrakeWise_Plus_MX25L3233F.stldr -w Appli/build/BrakeWise_Plus_Appli.elf -v -rst
 ```
-
-SWD connects only under reset (`mode=UR`), at 100 kHz on the current boards;
-re-run the command if it reports "No STM32 target found". After a firmware
-change only Appli needs reflashing.
 
 ## Status
 
-Firmware 3.6.0 (apps only, no browser viewer). Runs on the first V1 boards;
-bring-up results are in the BrakeWise V1 Main PCB test report (SN001).
+Firmware 3.3.0. Builds clean; not yet tested on hardware. Lasers, OLED and
+BTN2 are unused in this version.
 
 ## Android app
 

@@ -1,0 +1,655 @@
+package __PACKAGE_NAME__.treaddepth
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.hardware.usb.UsbDevice
+import android.media.midi.MidiDevice
+import android.media.midi.MidiDeviceInfo
+import android.media.midi.MidiInputPort
+import android.media.midi.MidiManager
+import android.media.midi.MidiOutputPort
+import android.media.midi.MidiReceiver
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.io.IOException
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+import __PACKAGE_NAME__.treaddepth.vision.DepthEstimator
+import __PACKAGE_NAME__.treaddepth.vision.FieldCalibrationStore
+import __PACKAGE_NAME__.treaddepth.vision.FieldCalibrator
+import __PACKAGE_NAME__.treaddepth.vision.LaserCalibration
+import __PACKAGE_NAME__.treaddepth.vision.LaserCandidateFinder
+
+/**
+ * Android USB MIDI bridge for the ATI tread-depth tool.
+ *
+ * Every ICD event the tool sends, depth readings included, is forwarded to
+ * React Native as a `brakewiseTreadToolEvent`, matching the prototype's event
+ * stream. Hardware discovery, port management, byte-stream parsing, and the
+ * ICD value mapping stay contained here so the rest of BrakeWise has no MIDI
+ * dependency.
+ */
+class TreadDepthMidiModule(
+    private val reactContext: ReactApplicationContext,
+) : ReactContextBaseJavaModule(reactContext) {
+    private val midiManager =
+        reactContext.getSystemService(Context.MIDI_SERVICE) as? MidiManager
+    private val packageManager = reactContext.packageManager
+    private val handler = Handler(Looper.getMainLooper())
+    private val parser = MidiPacketParser()
+    private val parserLock = Any()
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val laserDetector = LaserCandidateFinder()
+    private val factoryCalibration = LaserCalibration.FITTED_STAND_NEAR_640x480
+
+    @Volatile
+    private var laserCalibration = factoryCalibration
+
+    private var started = false
+    private var currentInfo: MidiDeviceInfo? = null
+    private var device: MidiDevice? = null
+    private var receivePort: MidiOutputPort? = null
+    private var sendPort: MidiInputPort? = null
+    private var toolEventListenerCount = 0
+    private var desiredIlluminationBrightness = 0
+    private var lastSentIlluminationBrightness: Int? = null
+    private var pendingLasersOffCommand = false
+    private var supportsToolStorage = false
+    private var toolUid: String? = null
+
+    override fun getName(): String = MODULE_NAME
+
+    /**
+     * Required by React Native's NativeEventEmitter. Adding a listener also
+     * starts tool discovery; a tool plugged in later is picked up by
+     * [deviceCallback].
+     */
+    @ReactMethod
+    fun addListener(eventName: String) {
+        if (eventName != TOOL_EVENT_NAME) return
+        handler.post {
+            toolEventListenerCount++
+            ensureStarted()?.let { reason ->
+                Log.i(TAG, "Tool-event listener waiting: " + reason)
+            }
+        }
+    }
+
+    /** Required by React Native's NativeEventEmitter subscription lifecycle. */
+    @ReactMethod
+    fun removeListeners(count: Double) {
+        handler.post {
+            toolEventListenerCount =
+                (toolEventListenerCount - count.toInt()).coerceAtLeast(0)
+        }
+    }
+
+    private val deviceCallback = object : MidiManager.DeviceCallback() {
+        override fun onDeviceAdded(info: MidiDeviceInfo) {
+            if (currentInfo == null && matchesTool(info)) connectTo(info)
+        }
+
+        override fun onDeviceRemoved(info: MidiDeviceInfo) {
+            if (info.id != currentInfo?.id) return
+            Log.i(TAG, "Tread-depth tool removed")
+            closeDevice()
+            emitToolEvent(EVENT_TOOL_DISCONNECTED)
+            scanForTool()
+        }
+    }
+
+    /**
+     * Reports whether the connected USB device exposes the known tread-tool
+     * MIDI API. This intentionally queries Android's current device list on
+     * every call rather than caching connection state.
+     */
+    @ReactMethod
+    fun canMeasureTreads(promise: Promise) {
+        handler.post {
+            val manager = midiManager
+            if (
+                manager == null ||
+                !packageManager.hasSystemFeature(PackageManager.FEATURE_MIDI) ||
+                !packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+            ) {
+                promise.resolve(false)
+                return@post
+            }
+
+            @Suppress("DEPRECATION")
+            promise.resolve(manager.devices.any(::matchesTool))
+        }
+    }
+
+    /** Sets the tool illumination LED using the ICD App -> Tool CC 17 command. */
+    @ReactMethod
+    fun setIlluminationBrightness(percent: Double) {
+        handler.post {
+            desiredIlluminationBrightness =
+                percent.roundToInt().coerceIn(ILLUMINATION_MIN, ILLUMINATION_MAX)
+
+            val startupError = ensureStarted()
+            if (startupError != null) {
+                Log.i(TAG, "Illumination command waiting: " + startupError)
+                return@post
+            }
+
+            sendDesiredIllumination()
+        }
+    }
+
+    /** Turns off both measurement lasers using the ICD App -> Tool CC 18 command. */
+    @ReactMethod
+    fun requestLasersOff() {
+        handler.post {
+            pendingLasersOffCommand = true
+            val startupError = ensureStarted()
+            if (startupError != null) {
+                Log.i(TAG, "Laser-off command waiting: " + startupError)
+                return@post
+            }
+            sendPendingLasersOff()
+        }
+    }
+
+    /**
+     * Runs the vendor laser-pair detector and calibrated depth estimator on a
+     * captured still. Image work stays off the React Native and MIDI threads.
+     */
+    @ReactMethod
+    fun analyzeLaserPhoto(uri: String, promise: Promise) {
+        val calibration = laserCalibration
+        val calibrationUid = toolUid
+        analysisExecutor.execute {
+            try {
+                val path = if (uri.startsWith("file://")) {
+                    android.net.Uri.parse(uri).path
+                } else {
+                    uri
+                }
+                if (path.isNullOrBlank()) {
+                    promise.reject(ERROR_LASER_ANALYSIS, "Laser photo URI has no file path")
+                    return@execute
+                }
+
+                val bitmap = BitmapFactory.decodeFile(path)
+                if (bitmap == null) {
+                    promise.reject(ERROR_LASER_ANALYSIS, "Could not decode the laser photo")
+                    return@execute
+                }
+
+                val (detection, estimate) = try {
+                    val pixels = IntArray(bitmap.width * bitmap.height)
+                    bitmap.getPixels(
+                        pixels,
+                        0,
+                        bitmap.width,
+                        0,
+                        0,
+                        bitmap.width,
+                        bitmap.height,
+                    )
+                    val detection = laserDetector.detect(pixels, bitmap.width, bitmap.height)
+                    detection to DepthEstimator(calibration, alwaysReport = true).estimate(detection)
+                } finally {
+                    bitmap.recycle()
+                }
+
+                val result = Arguments.createMap().apply {
+                    val distance = estimate.depthMm
+                    if (distance != null && distance.isFinite()) {
+                        putDouble("targetDistanceMm", distance)
+                    } else {
+                        putNull("targetDistanceMm")
+                    }
+                    putBoolean("valid", estimate.valid)
+                    putDouble("confidence", estimate.confidence)
+                    putInt("frameWidthPx", detection.frameWidthPx)
+                    putInt("frameHeightPx", detection.frameHeightPx)
+                    putInt("candidateCount", detection.candidates.size)
+                    putInt("extraBlobCount", detection.extraBlobCount)
+                    putDouble("detectionConfidence", detection.confidence)
+                    putNullableFiniteDouble("zGapMm", estimate.zGapMm)
+                    putNullableFiniteDouble("duPx", estimate.duPx)
+                    putNullableFiniteDouble("dvPx", estimate.dvPx)
+                    putNullableFiniteDouble("separationPx", estimate.separationPx)
+                    estimate.uncertaintyMm?.takeIf(Double::isFinite)?.let {
+                        putDouble("uncertaintyMm", it)
+                    } ?: putNull("uncertaintyMm")
+                    estimate.reasonIfInvalid?.let {
+                        putString("reasonIfInvalid", it)
+                    } ?: putNull("reasonIfInvalid")
+                    putString("calibrationSource", calibration.source)
+                    calibrationUid?.let { putString("toolUid", it) } ?: putNull("toolUid")
+                    putArray(
+                        "warnings",
+                        Arguments.fromList(estimate.warnings),
+                    )
+                }
+                promise.resolve(result)
+            } catch (error: Throwable) {
+                Log.w(TAG, "Laser photo analysis failed", error)
+                promise.reject(ERROR_LASER_ANALYSIS, "Laser photo analysis failed", error)
+            }
+        }
+    }
+
+    private fun com.facebook.react.bridge.WritableMap.putNullableFiniteDouble(
+        key: String,
+        value: Double?,
+    ) {
+        if (value != null && value.isFinite()) {
+            putDouble(key, value)
+        } else {
+            putNull(key)
+        }
+    }
+
+    override fun invalidate() {
+        handler.post {
+            toolEventListenerCount = 0
+            stopConnection()
+        }
+        analysisExecutor.shutdownNow()
+        super.invalidate()
+    }
+
+    /** Starts discovery; returns why the tool is unavailable, or null. */
+    private fun ensureStarted(): String? {
+        if (midiManager == null || !packageManager.hasSystemFeature(PackageManager.FEATURE_MIDI)) {
+            return "This device does not support Android MIDI"
+        }
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) {
+            return "This device does not support USB host mode"
+        }
+
+        if (!started) {
+            started = true
+            @Suppress("DEPRECATION")
+            midiManager.registerDeviceCallback(deviceCallback, handler)
+        }
+
+        if (receivePort != null || currentInfo != null) return null
+        return if (scanForTool()) {
+            null
+        } else {
+            "No Brake Tread Tool is connected"
+        }
+    }
+
+    private fun scanForTool(): Boolean {
+        val manager = midiManager ?: return false
+        @Suppress("DEPRECATION")
+        val match = manager.devices.firstOrNull(::matchesTool) ?: return false
+        connectTo(match)
+        return true
+    }
+
+    private fun connectTo(info: MidiDeviceInfo) {
+        val manager = midiManager ?: return
+        currentInfo = info
+        val name = displayName(info)
+        Log.i(TAG, "Opening tread-depth tool: " + name)
+
+        manager.openDevice(
+            info,
+            { opened ->
+                if (opened == null) {
+                    Log.w(TAG, "Could not open " + name)
+                    currentInfo = null
+                    return@openDevice
+                }
+                if (currentInfo?.id != info.id) {
+                    opened.close()
+                    return@openDevice
+                }
+                device = opened
+                openReceivePort(opened, info, name)
+            },
+            handler,
+        )
+    }
+
+    private fun openReceivePort(
+        opened: MidiDevice,
+        info: MidiDeviceInfo,
+        name: String,
+    ) {
+        if (info.outputPortCount == 0) {
+            Log.w(TAG, name + " has no MIDI output port")
+            closeDevice()
+            return
+        }
+
+        synchronized(parserLock) { parser.reset() }
+        val port = opened.openOutputPort(0)
+        if (port == null) {
+            Log.w(TAG, "Could not open the tread tool MIDI output")
+            closeDevice()
+            return
+        }
+
+        port.connect(receiver)
+        receivePort = port
+        openSendPort(opened, info, name)
+        Log.i(TAG, "Receiving tread-depth data from " + name)
+        emitToolEvent(EVENT_TOOL_CONNECTED)
+    }
+
+    private fun openSendPort(
+        opened: MidiDevice,
+        info: MidiDeviceInfo,
+        name: String,
+    ) {
+        if (info.inputPortCount == 0) {
+            Log.i(TAG, name + " has no MIDI input port; illumination control unavailable")
+            return
+        }
+
+        val port = opened.openInputPort(0)
+        if (port == null) {
+            Log.w(TAG, "Could not open the tread tool MIDI input")
+            return
+        }
+
+        sendPort = port
+        lastSentIlluminationBrightness = null
+        sendDesiredIllumination()
+        sendPendingLasersOff()
+        requestStoredCalibration(info)
+    }
+
+    private fun sendDesiredIllumination() {
+        val brightness = desiredIlluminationBrightness
+        if (brightness == lastSentIlluminationBrightness) return
+        if (!sendControlChange(ILLUMINATION_CC, brightness)) return
+
+        lastSentIlluminationBrightness = brightness
+        Log.i(TAG, "Set illumination brightness to " + brightness + "%")
+    }
+
+    private fun sendPendingLasersOff() {
+        if (!pendingLasersOffCommand) return
+        if (!sendControlChange(LASERS_OFF_CC, LASERS_OFF_VALUE)) return
+        Log.i(TAG, "Requested lasers off")
+    }
+
+    private fun sendSysEx(message: ByteArray): Boolean {
+        val port = sendPort ?: return false
+        return try {
+            port.send(message, 0, message.size)
+            true
+        } catch (error: IOException) {
+            Log.w(TAG, "Could not send MIDI SysEx", error)
+            false
+        }
+    }
+
+    private fun sendControlChange(controller: Int, value: Int): Boolean {
+        val port = sendPort ?: return false
+        val message = byteArrayOf(
+            CONTROL_CHANGE_CHANNEL_ONE.toByte(),
+            controller.toByte(),
+            value.toByte(),
+        )
+
+        return try {
+            port.send(message, 0, message.size)
+            true
+        } catch (error: IOException) {
+            Log.w(TAG, "Could not send MIDI control change", error)
+            false
+        }
+    }
+
+    private val receiver = object : MidiReceiver() {
+        override fun onSend(
+            message: ByteArray,
+            offset: Int,
+            count: Int,
+            timestamp: Long,
+        ) {
+            val parsed = synchronized(parserLock) {
+                parser.feed(message, offset, count)
+            }
+            for (sysEx in parsed.sysEx) {
+                handler.post { handleSysEx(sysEx) }
+            }
+            for (change in parsed.controlChanges) {
+                handler.post { handleControlChange(change) }
+            }
+        }
+    }
+
+    private fun handleControlChange(change: ControlChange) {
+        // ICD: Control Change, channel 1 (zero-based 0), controller 16 only.
+        if (change.channel != TOOL_CHANNEL || change.controller != TOOL_CC) return
+
+        when (change.value) {
+            in MEASUREMENT_MIN..MEASUREMENT_MAX -> emitToolEvent(EVENT_MEASUREMENT) {
+                putInt("quarterMm", change.value)
+                putDouble("depthMm", change.value * MM_PER_UNIT)
+            }
+            INVALID_MEASUREMENT -> emitToolEvent(EVENT_INVALID_MEASUREMENT)
+            LASERS_ON -> emitToolEvent(EVENT_LASERS_ON)
+            LASERS_OFF -> {
+                pendingLasersOffCommand = false
+                emitToolEvent(EVENT_LASERS_OFF)
+            }
+            CAPTURE_IMAGE -> emitToolEvent(EVENT_CAPTURE_IMAGE)
+            // ICD: log reserved values and ignore them; never guess a meaning.
+            else -> Log.d(TAG, "Ignoring reserved tool value " + change.value)
+        }
+    }
+
+    private fun requestStoredCalibration(info: MidiDeviceInfo) {
+        supportsToolStorage = classifyAsModern(info)
+        toolUid = null
+        laserCalibration = factoryCalibration
+        if (supportsToolStorage) {
+            if (!sendSysEx(ToolStorage.identifyRequest())) {
+                Log.w(TAG, "Could not request tool identity; factory laser calibration remains active")
+            }
+        } else {
+            installCachedCalibration(null)
+        }
+    }
+
+    private fun handleSysEx(message: ByteArray) {
+        if (!supportsToolStorage) return
+        when (val response = ToolStorage.decode(message)) {
+            is ToolStorage.Response.Identify -> {
+                toolUid = response.identity.uid
+                if (
+                    response.identity.capabilities.storagePresent &&
+                    response.identity.slotOneLength > 0
+                ) {
+                    if (!sendSysEx(ToolStorage.getRequest(ToolStorage.SLOT_APP_BLOB))) {
+                        installCachedCalibration(response.identity.uid)
+                    }
+                } else {
+                    installCachedCalibration(response.identity.uid)
+                }
+            }
+            is ToolStorage.Response.Data -> {
+                if (response.slot != ToolStorage.SLOT_APP_BLOB) return
+                val uid = toolUid
+                val samples = runCatching {
+                    FieldCalibrationStore.parse(response.payload.decodeToString())
+                }.onFailure {
+                    Log.w(TAG, "Could not parse the tool's laser calibration", it)
+                }.getOrDefault(emptyList())
+                if (samples.isEmpty()) {
+                    Log.w(TAG, "Tool calibration slot held no usable samples")
+                    installCachedCalibration(uid)
+                    return
+                }
+                installCalibration(samples, "tool")
+                runCatching {
+                    FieldCalibrationStore.save(calibrationDirectory(), samples, uid)
+                }.onFailure {
+                    Log.w(TAG, "Could not cache the tool's laser calibration", it)
+                }
+            }
+            is ToolStorage.Response.Nack -> {
+                Log.w(TAG, "Tool rejected calibration request: " + response.message)
+                installCachedCalibration(toolUid)
+            }
+            // The probe's live depth, sent continuously; shows that MIDI is flowing.
+            is ToolStorage.Response.Telemetry -> emitToolEvent(EVENT_LIVE_DEPTH) {
+                putDouble("depthMm", response.depthMm)
+            }
+            is ToolStorage.Response.Malformed -> {
+                Log.w(TAG, "Malformed tool calibration response: " + response.reason)
+                installCachedCalibration(toolUid)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun installCachedCalibration(uid: String?) {
+        val samples = FieldCalibrationStore.load(calibrationDirectory(), uid) {
+            Log.w(TAG, "Could not read cached laser calibration", it)
+        }
+        if (samples.isNotEmpty()) installCalibration(samples, "tablet cache")
+    }
+
+    private fun installCalibration(samples: List<FieldCalibrator.Sample>, origin: String) {
+        when (val outcome = FieldCalibrator.fit(samples, factoryCalibration)) {
+            is FieldCalibrator.Outcome.Accepted -> {
+                laserCalibration = outcome.calibration
+                Log.i(
+                    TAG,
+                    "Installed $origin laser calibration from ${outcome.usedSamples.size} samples",
+                )
+            }
+            is FieldCalibrator.Outcome.Rejected -> {
+                laserCalibration = factoryCalibration
+                Log.w(TAG, "$origin laser calibration rejected: " + outcome.reason)
+            }
+        }
+    }
+
+    private fun calibrationDirectory(): java.io.File =
+        reactContext.getExternalFilesDir(null) ?: reactContext.filesDir
+
+    private fun classifyAsModern(info: MidiDeviceInfo): Boolean {
+        @Suppress("DEPRECATION")
+        val usb = info.properties.get(MidiDeviceInfo.PROPERTY_USB_DEVICE) as? UsbDevice
+            ?: return false
+        val parts = usb.version?.split('.') ?: return false
+        if (parts.size != 2) return false
+        val major = parts[0].toIntOrNull(16) ?: return false
+        val minor = parts[1].toIntOrNull(16) ?: return false
+        return ((major shl 8) or minor) >= FIRST_STORAGE_BCD
+    }
+
+    private fun emitToolEvent(
+        type: String,
+        payload: com.facebook.react.bridge.WritableMap.() -> Unit = {},
+    ) {
+        if (toolEventListenerCount <= 0) return
+
+        val event = Arguments.createMap().apply {
+            putString("type", type)
+            putDouble("receivedAt", System.currentTimeMillis().toDouble())
+            payload()
+        }
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit(TOOL_EVENT_NAME, event)
+    }
+
+    private fun closeDevice() {
+        try {
+            receivePort?.close()
+            sendPort?.close()
+            device?.close()
+        } catch (error: IOException) {
+            Log.w(TAG, "Error closing tread-depth MIDI device", error)
+        }
+        receivePort = null
+        sendPort = null
+        lastSentIlluminationBrightness = null
+        pendingLasersOffCommand = false
+        supportsToolStorage = false
+        toolUid = null
+        laserCalibration = factoryCalibration
+        device = null
+        currentInfo = null
+        synchronized(parserLock) { parser.reset() }
+    }
+
+    private fun stopConnection() {
+        if (started) {
+            midiManager?.unregisterDeviceCallback(deviceCallback)
+            started = false
+        }
+        closeDevice()
+    }
+
+    private fun matchesTool(info: MidiDeviceInfo): Boolean {
+        val properties = info.properties
+        val candidates = listOfNotNull(
+            properties.getString(MidiDeviceInfo.PROPERTY_PRODUCT),
+            properties.getString(MidiDeviceInfo.PROPERTY_NAME),
+        )
+        return candidates.any { candidate ->
+            KNOWN_PRODUCT_STRINGS.any { known ->
+                known.equals(candidate.trim(), ignoreCase = true)
+            }
+        }
+    }
+
+    private fun displayName(info: MidiDeviceInfo): String =
+        info.properties.getString(MidiDeviceInfo.PROPERTY_PRODUCT)
+            ?: info.properties.getString(MidiDeviceInfo.PROPERTY_NAME)
+            ?: "MIDI device #" + info.id
+
+    companion object {
+        private const val MODULE_NAME = "TreadDepthMidiModule"
+        private const val TAG = "TreadDepthMidi"
+
+        private const val TOOL_CHANNEL = 0
+        private const val TOOL_CC = 16
+        private const val MEASUREMENT_MIN = 0
+        private const val MEASUREMENT_MAX = 100
+        private const val INVALID_MEASUREMENT = 127
+        private const val LASERS_ON = 115
+        private const val LASERS_OFF = 116
+        private const val CAPTURE_IMAGE = 120
+        private const val MM_PER_UNIT = 0.25
+
+        private const val CONTROL_CHANGE_CHANNEL_ONE = 0xB0
+        private const val ILLUMINATION_CC = 0x11
+        private const val LASERS_OFF_CC = 0x12
+        private const val LASERS_OFF_VALUE = 0
+        private const val ILLUMINATION_MIN = 0
+        private const val ILLUMINATION_MAX = 100
+
+        private const val TOOL_EVENT_NAME = "brakewiseTreadToolEvent"
+        private const val EVENT_LASERS_ON = "lasersOn"
+        private const val EVENT_LASERS_OFF = "lasersOff"
+        private const val EVENT_CAPTURE_IMAGE = "captureImage"
+        private const val EVENT_MEASUREMENT = "measurement"
+        private const val EVENT_INVALID_MEASUREMENT = "invalidMeasurement"
+        private const val EVENT_TOOL_CONNECTED = "toolConnected"
+        private const val EVENT_TOOL_DISCONNECTED = "toolDisconnected"
+        private const val EVENT_LIVE_DEPTH = "liveDepth"
+
+        private const val ERROR_LASER_ANALYSIS = "LASER_ANALYSIS_FAILED"
+
+        private const val FIRST_STORAGE_BCD = 0x0200
+
+        private val KNOWN_PRODUCT_STRINGS =
+            listOf("BrakeWise Plus Tool", "Break Tread Tool", "Brake Tread Tool")
+    }
+}

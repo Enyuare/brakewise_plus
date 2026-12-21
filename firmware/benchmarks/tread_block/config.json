@@ -1,0 +1,17 @@
+{
+  "_comment": "BrakeWise tread-depth accuracy benchmark against a 3D-printed reference block.",
+
+  "base_url": "http://192.168.7.1",
+  "app_key": "bef241eb9bdc4382b2815fabdd5bd23a",
+  "app_key_header": "X-BrakeWise-Key",
+  "endpoint": "/tread.events",
+
+  "holes_mm": [2, 4, 6, 8, 10, 12],
+
+  "reference_mm": 13.0,
+  "_reference_mm_note": "measured_depth = reference_mm - tool_reading_mm. reference_mm is the probe's current stick-out length at rest (13 mm). The tool's 'mm' is how far the pin is pushed IN from rest; with the foot flat on the block over a hole of depth D the pin still sticks out D, so reading = 13 - D and measured = 13 - reading = D. If you trim/adjust the probe, update this length and re-run analyze.py (no re-capture needed). FYI the firmware's encoder full travel is 13.311 mm (full_counts/cpm); analyze.py prints it as a cross-check.",
+
+  "samples_per_hole": 20,
+  "sample_interval_s": 0.1,
+  "settle_s": 1.0
+}

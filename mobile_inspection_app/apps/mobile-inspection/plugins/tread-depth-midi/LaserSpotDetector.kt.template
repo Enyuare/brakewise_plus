@@ -1,0 +1,399 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+/**
+ * One detected laser spot. Coordinates are the brightness-weighted centroid
+ * of the spot's saturated core, in frame pixels.
+ *
+ * The core — not the red bloom — is the localiser. The bloom is broad,
+ * asymmetric on sloped surfaces and overlaps between the two spots at short
+ * standoff, so its centroid moves with the surface; the core is compact and
+ * repeatable. [bloomFloor] records how much red surrounds the core in its
+ * weakest direction, which is what actually separates a laser spot from a
+ * specular highlight (see [LaserSpotDetector]).
+ */
+data class LaserSpot(
+    val u: Double,
+    val v: Double,
+    val areaPx: Int,
+    val peakRedScore: Int,
+    val saturationFraction: Double,
+    /** Sum of brightness weights over the core; used to rank blobs. */
+    val strength: Double,
+    /** Weakest-sector mean redness in the surrounding ring. */
+    val bloomFloor: Double,
+)
+
+/**
+ * Result of running [LaserSpotDetector] on one frame. When [failureReason]
+ * is null exactly two spots were accepted, ordered by image position
+ * (NOT by laser identity — beyond the beam crossover the image-left spot
+ * belongs to the right-mounted laser; identity is assigned downstream in
+ * [DepthEstimator], never from vertical position, per the CAD handoff).
+ */
+data class LaserDetection(
+    val imageLeft: LaserSpot?,
+    val imageRight: LaserSpot?,
+    val extraBlobCount: Int,
+    val confidence: Double,
+    val frameWidthPx: Int,
+    val frameHeightPx: Int,
+    val failureReason: String?,
+    /**
+     * Every blob that reached the bloom-ranking stage, strongest bloom first
+     * — including the two that were accepted, and including the blobs present
+     * when a frame is refused.
+     *
+     * Diagnostics and calibration tooling only: the production path reads
+     * [imageLeft]/[imageRight]. Tooling needs it because pair *selection* is a
+     * judgement call on hostile imagery (a broad secondary reflection can
+     * out-bloom the spots themselves), and a calibration fit has to be able to
+     * see what was on offer rather than only what was chosen.
+     */
+    val candidates: List<LaserSpot> = emptyList(),
+) {
+    val ok: Boolean get() = failureReason == null && imageLeft != null && imageRight != null
+}
+
+/**
+ * Finds the two projected laser spots in a camera frame.
+ *
+ * The imagery is hostile: dark textured rubber, shiny machined metal with
+ * white specular streaks, red bloom around the spots and uncontrolled
+ * exposure. Three findings from the `test rig pictures/` captures drive the
+ * design, and each one killed a simpler approach that came before it:
+ *
+ *  - **Spot cores saturate, so red dominance cannot find them.** At the
+ *    centre of a spot R, G and B all clip and `R - max(G, B)` collapses to
+ *    ~6, well under any useful threshold. A red-dominance mask therefore
+ *    carves a hole out of every spot, biasing centroids outward and letting
+ *    neighbouring spots merge into one blob. Cores are found on BRIGHTNESS
+ *    ([coreBrightness]) instead.
+ *  - **Brightness alone picks specular streaks.** The white highlights along
+ *    the machined edge are as bright as a core, sit inside the red bloom (so
+ *    a halo gate passes them) and are frequently the LARGEST bright blob in
+ *    the frame (so ranking by size or brightness picks them over the real
+ *    spot). Measured: on `1cm_test_0` the streak beat both true spots.
+ *  - **What is uniquely laser is red bloom in EVERY direction.** Sampling
+ *    mean redness in 8 angular sectors of a ring and taking the weakest one
+ *    cleanly separates the two: true spots in working range score 42–68,
+ *    specular streaks score 0–1. This is the acceptance gate, and candidates
+ *    are ranked by it rather than by brightness.
+ *
+ * The same gate also, usefully, rejects frames the geometry cannot serve: at
+ * standoffs near the ~9 mm beam crossover the two blooms overlap and the
+ * surrounding surface falls into shadow, so no candidate reaches the
+ * threshold and the frame is refused rather than mismeasured.
+ */
+class LaserSpotDetector(
+    private val calibration: LaserCalibration,
+    private val coreBrightness: Int = 235,
+    private val haloMinRedness: Double = 12.0,
+    private val sectorMinRedness: Double = 25.0,
+    /**
+     * Whether to require the accepted pair to be separated more horizontally
+     * than vertically.
+     *
+     * True encodes this unit's ~32 deg mount and is what the app runs with.
+     * It must be turned off to MEASURE captures taken at a different camera
+     * rotation — at rolls past 45 deg the beam pair is legitimately stacked
+     * more vertically than horizontally, and the guard would reject every
+     * frame as "not a beam pair". Calibration tooling therefore disables it
+     * and checks the pair axis itself against the roll it fits.
+     */
+    private val requireHorizontalPairAxis: Boolean = true,
+) {
+
+    /**
+     * [argb] is width*height packed 0xAARRGGBB (Bitmap.getPixels layout).
+     */
+    fun detect(argb: IntArray, width: Int, height: Int): LaserDetection {
+        require(argb.size >= width * height) { "pixel buffer smaller than frame" }
+        // All pixel radii below were tuned at the 640x480 reference and scale
+        // with frame height (the sensor's 4:3 modes are a centred horizontal
+        // crop of the native 16:9 mode, so height is the faithful axis — see
+        // LaserCalibration.referenceScaleFor).
+        val scale = height.toDouble() / calibration.referenceHeightPx
+        val haloRadius = maxOf(3, (8 * scale).toInt())
+        val linkRadius = maxOf(2, (3 * scale).toInt())
+        val ringInner = 9.0 * scale
+        val ringOuter = 17.0 * scale
+        val minArea = maxOf(10, (10 * scale * scale).toInt())
+
+        val redness = IntArray(width * height)
+        val brightness = IntArray(width * height)
+        for (i in 0 until width * height) {
+            val p = argb[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            brightness[i] = maxOf(r, maxOf(g, b))
+            redness[i] = (r - maxOf(g, b)).coerceAtLeast(0)
+        }
+        val integral = SummedArea(redness, width, height)
+
+        // Only the horizontal band the spots can physically traverse is
+        // searched — wide while the device is uncalibrated, tightened by
+        // calibration (measured span on the real unit was v = 177..261).
+        val bandCenter = calibration.bandCenterV * height / calibration.referenceHeightPx
+        val bandHalf = calibration.bandHalfHeightPx * height / calibration.referenceHeightPx
+        val vMin = (bandCenter - bandHalf).toInt().coerceIn(0, height - 1)
+        val vMax = (bandCenter + bandHalf).toInt().coerceIn(0, height - 1)
+
+        // Core mask: bright, and sitting in a red neighbourhood at all.
+        val mask = BooleanArray(width * height)
+        var maskCount = 0
+        for (y in vMin..vMax) {
+            var i = y * width
+            for (x in 0 until width) {
+                if (brightness[i] >= coreBrightness &&
+                    integral.boxMean(x, y, haloRadius) >= haloMinRedness
+                ) {
+                    mask[i] = true
+                    maskCount++
+                }
+                i++
+            }
+        }
+        if (maskCount < 8) {
+            return failure(width, height, "no bright red-lit cores in the trajectory band")
+        }
+
+        val blobs = connectedComponents(mask, width, height, linkRadius)
+            .filter { it.size >= minArea }
+        if (blobs.isEmpty()) return failure(width, height, "no core large enough to be a spot")
+
+        // Rank by the radial-bloom gate, NOT by brightness or area: on this
+        // imagery the brightest/largest bright blob is often a specular
+        // streak, and only the bloom test can tell them apart.
+        val candidates = blobs
+            .sortedByDescending { pixels -> pixels.sumOf { brightness[it] } }
+            .take(6)
+            .map { pixels -> buildSpot(pixels, width, height, brightness, redness, integral, ringInner, ringOuter) }
+            .sortedByDescending { it.bloomFloor }
+
+        val best = candidates.firstOrNull()
+            ?: return failure(width, height, "no spot candidates")
+        if (candidates.size < 2 || candidates[1].bloomFloor < sectorMinRedness) {
+            val why = if (best.bloomFloor < sectorMinRedness) {
+                "no spot has red bloom on all sides (best %.0f < %.0f) — likely a " +
+                    "specular highlight, or standoff near the beam crossover where " +
+                    "the spots merge"
+            } else {
+                "only one spot has red bloom on all sides (second %.0f < %.0f) — " +
+                    "spots merged, one laser occluded, or out of range"
+            }
+            return failure(
+                width, height, candidates = candidates, reason = why.format(
+                    if (best.bloomFloor < sectorMinRedness) best.bloomFloor
+                    else candidates.getOrNull(1)?.bloomFloor ?: 0.0,
+                    sectorMinRedness,
+                ),
+            )
+        }
+
+        val pair = candidates.take(2).sortedBy { it.u }
+        val left = pair[0]
+        val right = pair[1]
+
+        // Both beams lie in the CAD's Y=0 plane, so their image separation is
+        // horizontal turned by the camera's roll. Measured roll on this unit
+        // is ~32 deg (dv/du ~ 0.63), so a pair separated more vertically than
+        // horizontally is not a beam pair — it is one spot split in two, or a
+        // spot paired with an unrelated blob.
+        val du = right.u - left.u
+        val dv = right.v - left.v
+        if (requireHorizontalPairAxis && kotlin.math.abs(dv) >= kotlin.math.abs(du)) {
+            return failure(
+                width, height, candidates = candidates,
+                reason = ("spot pair is separated more vertically (%.0f px) than " +
+                    "horizontally (%.0f px); not a beam pair").format(
+                    kotlin.math.abs(dv), kotlin.math.abs(du),
+                ),
+            )
+        }
+
+        // Confidence: how far both spots clear the bloom gate, how decisively
+        // they beat the next candidate, and a penalty for heavy saturation
+        // (a fully blown core localises less well).
+        val gateFactor = pair.fold(1.0) { acc, s ->
+            acc * (s.bloomFloor / (2 * sectorMinRedness)).coerceIn(0.0, 1.0)
+        }
+        val margin = candidates.getOrNull(2)?.let {
+            (1.0 - it.bloomFloor / pair.minOf { p -> p.bloomFloor }).coerceIn(0.0, 1.0)
+        } ?: 1.0
+        val satPenalty = 1.0 - 0.4 * pair.maxOf { it.saturationFraction }
+        val confidence = (gateFactor * (0.5 + 0.5 * margin) * satPenalty).coerceIn(0.0, 1.0)
+
+        return LaserDetection(
+            imageLeft = left,
+            imageRight = right,
+            extraBlobCount = (candidates.size - 2).coerceAtLeast(0),
+            confidence = confidence,
+            frameWidthPx = width,
+            frameHeightPx = height,
+            failureReason = null,
+            candidates = candidates,
+        )
+    }
+
+    private fun buildSpot(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        brightness: IntArray,
+        redness: IntArray,
+        integral: SummedArea,
+        ringInner: Double,
+        ringOuter: Double,
+    ): LaserSpot {
+        var wSum = 0.0
+        var uSum = 0.0
+        var vSum = 0.0
+        var peak = 0
+        var saturated = 0
+        for (idx in pixels) {
+            val w = brightness[idx].toDouble()
+            wSum += w
+            uSum += w * (idx % width)
+            vSum += w * (idx / width)
+            if (redness[idx] > peak) peak = redness[idx]
+            if (brightness[idx] >= 250) saturated++
+        }
+        val u = uSum / wSum
+        val v = vSum / wSum
+        return LaserSpot(
+            u = u,
+            v = v,
+            areaPx = pixels.size,
+            peakRedScore = peak,
+            saturationFraction = saturated.toDouble() / pixels.size,
+            strength = wSum,
+            bloomFloor = weakestSectorRedness(redness, width, height, u, v, ringInner, ringOuter),
+        )
+    }
+
+    /**
+     * Mean redness in the weakest of [SECTORS] angular sectors of the ring
+     * [ringInner]..[ringOuter] around (u, v). A laser spot is ringed by bloom
+     * in every direction; a specular highlight on an edge is not.
+     */
+    private fun weakestSectorRedness(
+        redness: IntArray,
+        width: Int,
+        height: Int,
+        u: Double,
+        v: Double,
+        ringInner: Double,
+        ringOuter: Double,
+    ): Double {
+        val sums = DoubleArray(SECTORS)
+        val counts = IntArray(SECTORS)
+        val r = ringOuter.toInt() + 1
+        val y0 = (v - r).toInt().coerceAtLeast(0)
+        val y1 = (v + r).toInt().coerceAtMost(height - 1)
+        val x0 = (u - r).toInt().coerceAtLeast(0)
+        val x1 = (u + r).toInt().coerceAtMost(width - 1)
+        for (y in y0..y1) {
+            val dy = y - v
+            for (x in x0..x1) {
+                val dx = x - u
+                val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                if (dist < ringInner || dist > ringOuter) continue
+                var s = ((kotlin.math.atan2(dy, dx) + Math.PI) / (2 * Math.PI) * SECTORS).toInt()
+                if (s >= SECTORS) s = SECTORS - 1
+                sums[s] += redness[y * width + x]
+                counts[s]++
+            }
+        }
+        var weakest = Double.MAX_VALUE
+        for (s in 0 until SECTORS) {
+            // A sector that falls entirely outside the frame cannot vouch for
+            // the candidate; treat it as unsupported.
+            val mean = if (counts[s] == 0) 0.0 else sums[s] / counts[s]
+            if (mean < weakest) weakest = mean
+        }
+        return if (weakest == Double.MAX_VALUE) 0.0 else weakest
+    }
+
+    /** 8-connected labelling with a [link]-radius bridge over JPEG speckle. */
+    private fun connectedComponents(
+        mask: BooleanArray,
+        width: Int,
+        height: Int,
+        link: Int,
+    ): List<IntArray> {
+        val seen = BooleanArray(mask.size)
+        val out = ArrayList<IntArray>()
+        val stack = ArrayDeque<Int>()
+        for (start in mask.indices) {
+            if (!mask[start] || seen[start]) continue
+            val pixels = ArrayList<Int>()
+            seen[start] = true
+            stack.addLast(start)
+            while (stack.isNotEmpty()) {
+                val idx = stack.removeLast()
+                pixels.add(idx)
+                val cx = idx % width
+                val cy = idx / width
+                for (dy in -link..link) {
+                    val ny = cy + dy
+                    if (ny < 0 || ny >= height) continue
+                    for (dx in -link..link) {
+                        val nx = cx + dx
+                        if (nx < 0 || nx >= width) continue
+                        val n = ny * width + nx
+                        if (mask[n] && !seen[n]) {
+                            seen[n] = true
+                            stack.addLast(n)
+                        }
+                    }
+                }
+            }
+            out.add(pixels.toIntArray())
+        }
+        return out
+    }
+
+    private fun failure(
+        w: Int,
+        h: Int,
+        reason: String,
+        candidates: List<LaserSpot> = emptyList(),
+    ) = LaserDetection(null, null, 0, 0.0, w, h, reason, candidates)
+
+    /** Summed-area table for O(1) box means over the redness map. */
+    private class SummedArea(source: IntArray, val width: Int, val height: Int) {
+        private val sums = LongArray((width + 1) * (height + 1))
+
+        init {
+            for (y in 0 until height) {
+                var rowSum = 0L
+                for (x in 0 until width) {
+                    rowSum += source[y * width + x]
+                    sums[(y + 1) * (width + 1) + (x + 1)] =
+                        sums[y * (width + 1) + (x + 1)] + rowSum
+                }
+            }
+        }
+
+        fun boxMean(x: Int, y: Int, r: Int): Double {
+            val x0 = (x - r).coerceAtLeast(0)
+            val y0 = (y - r).coerceAtLeast(0)
+            val x1 = (x + r).coerceAtMost(width - 1)
+            val y1 = (y + r).coerceAtMost(height - 1)
+            val w = x1 - x0 + 1
+            val h = y1 - y0 + 1
+            if (w <= 0 || h <= 0) return 0.0
+            val total = sums[(y1 + 1) * (width + 1) + (x1 + 1)] -
+                sums[y0 * (width + 1) + (x1 + 1)] -
+                sums[(y1 + 1) * (width + 1) + x0] +
+                sums[y0 * (width + 1) + x0]
+            return total.toDouble() / (w * h)
+        }
+    }
+
+    private companion object {
+        const val SECTORS = 8
+    }
+}
+

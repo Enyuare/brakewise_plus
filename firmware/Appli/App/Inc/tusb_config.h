@@ -51,9 +51,11 @@ extern "C" {
 /* NCM: 3 IN NTBs so lwIP can queue segments while one is on the bus
    (1 made LinkOutput spin in tud_task for up to 125 ms per send while
    streaming); 2 OUT so the host can send while one is being parsed. */
-#define CFG_TUD_NCM_IN_NTB_MAX_SIZE   2048
+/* fw 3.6.4 (2026-12-14): IN NTB 2048 -> 8192 so one USB transfer carries
+   up to 5 full datagrams (NCM batching) instead of 1. */
+#define CFG_TUD_NCM_IN_NTB_MAX_SIZE   8192
 #define CFG_TUD_NCM_OUT_NTB_MAX_SIZE  2048
-#define CFG_TUD_NCM_IN_NTB_N          3
+#define CFG_TUD_NCM_IN_NTB_N          2   /* 3.6.4: was 3 (x2048); 2 x 8192 fits RAM */
 #define CFG_TUD_NCM_OUT_NTB_N         2
 
 #ifdef __cplusplus

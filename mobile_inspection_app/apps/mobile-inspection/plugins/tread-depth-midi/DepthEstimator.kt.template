@@ -1,0 +1,414 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+/**
+ * Final output of the laser-depth pipeline. [depthMm] is null whenever
+ * [valid] is false — depth deliberately does not always return a number.
+ */
+data class DepthEstimate(
+    val depthMm: Double?,
+    val confidence: Double,
+    /** Image-left / image-right spot centroids (frame px), when detected. */
+    val leftCentroid: LaserSpot?,
+    val rightCentroid: LaserSpot?,
+    val valid: Boolean,
+    val reasonIfInvalid: String?,
+    /**
+     * Checks that did NOT hold but were not treated as fatal, in
+     * always-report mode. A depth accompanied by warnings is a number the
+     * geometry does not fully support — reported because reporting was asked
+     * for, and flagged so it is not mistaken for a clean reading.
+     */
+    val warnings: List<String> = emptyList(),
+    /** Depth from the calibration's primary observable. */
+    val zGapMm: Double?,
+    /**
+     * Identity-ordered horizontal offset, signed (upper spot's u minus lower
+     * spot's u). The primary observable under [DepthObservable.SIGNED_DU].
+     */
+    val duPx: Double? = null,
+    /**
+     * Vertical offset magnitude between the spots. Independent geometric
+     * validation, never depth: constant with depth on this unit, so a frame
+     * whose |dv| is off-manifold is not showing a genuine beam pair.
+     */
+    val dvPx: Double? = null,
+    /** Euclidean separation. Diagnostic only now — see [DepthObservable]. */
+    val separationPx: Double? = null,
+    /**
+     * Estimated 1-sigma uncertainty of [depthMm], in millimetres.
+     *
+     * Built from measurable quantities rather than assigned by feel — see
+     * [DepthEstimator.uncertaintyMm]. [confidence] is a normalisation of this
+     * onto 0..1; this field is the one to reason with.
+     */
+    val uncertaintyMm: Double? = null,
+    /**
+     * Cross-check depths from each spot's own u (image-left spot = the
+     * right-MOUNTED laser beyond the crossover). Null until the per-spot
+     * models are calibrated — with nominal cx/roll they are meaningless.
+     */
+    val zImageLeftMm: Double?,
+    val zImageRightMm: Double?,
+    /** True: identity mapping used was image-left = right-mounted laser. */
+    val beamsCrossed: Boolean,
+) {
+    companion object {
+        fun invalid(
+            reason: String,
+            detection: LaserDetection? = null,
+            zGap: Double? = null,
+            duPx: Double? = null,
+            dvPx: Double? = null,
+            separationPx: Double? = null,
+        ) = DepthEstimate(
+            depthMm = null,
+            confidence = 0.0,
+            leftCentroid = detection?.imageLeft,
+            rightCentroid = detection?.imageRight,
+            valid = false,
+            reasonIfInvalid = reason,
+            warnings = emptyList(),
+            zGapMm = zGap,
+            duPx = duPx,
+            dvPx = dvPx,
+            separationPx = separationPx,
+            zImageLeftMm = null,
+            zImageRightMm = null,
+            beamsCrossed = true,
+        )
+    }
+}
+
+/**
+ * Turns a [LaserDetection] into a depth estimate using the per-device
+ * [LaserCalibration] (which may still be the uncalibrated CAD-nominal seed;
+ * the estimate then carries reduced confidence).
+ *
+ * Pipeline: identity -> primary observable -> trajectory sanity ->
+ * per-spot cross-check -> range check -> confidence.
+ *
+ * Observable policy (2026-08-26): depth comes from whichever quantity the
+ * calibration declares in [DepthObservable] — signed du for units where the
+ * vertical offset does not vary with depth, the Euclidean separation for the
+ * legacy coplanar-beam fit. |dv| is independent geometric validation and never
+ * feeds depth; the Euclidean separation is reported as a diagnostic.
+ *
+ * Identity note (CAD handoff, critical warnings 1 and 3): the two beams
+ * cross at ~50.5 mm, so throughout the working range the image-left spot is
+ * the right-mounted laser. Identity is taken from the crossed-beam geometry
+ * plus the calibrated vertical-offset model — NEVER from raw vertical
+ * position, which is nominally zero and tolerance-driven in reality.
+ */
+class DepthEstimator(
+    private val calibration: LaserCalibration,
+    private val geometry: LaserGeometry = LaserGeometry.CAD_NOMINAL,
+    /**
+     * When true, every frame that yields a spot pair yields a depth.
+     *
+     * The geometric checks — beam-crossover ambiguity, the vertical-offset
+     * trajectory, the calibrated range — stop refusing and instead record a
+     * warning and cut confidence. Only two things still produce no number:
+     * no pair was detected, or the measured observable has no solution under
+     * the model at all (past the infinite-depth asymptote), where there is
+     * arithmetically nothing to report.
+     *
+     * Defaults to false so the checks keep their meaning for callers that want
+     * a refusal rather than a doubtful figure.
+     */
+    private val alwaysReport: Boolean = false,
+) {
+
+    fun estimate(detection: LaserDetection): DepthEstimate {
+        if (!detection.ok) {
+            return DepthEstimate.invalid(
+                detection.failureReason ?: "laser spots not detected", detection,
+            )
+        }
+        val left = detection.imageLeft!!
+        val right = detection.imageRight!!
+        val w = detection.frameWidthPx
+        val h = detection.frameHeightPx
+
+        val dvPx = kotlin.math.abs(right.v - left.v)
+        val separationPx = kotlin.math.hypot(right.u - left.u, right.v - left.v)
+
+        // Identity — which spot is which physical laser — comes from the
+        // vertical offset, and ONLY when that offset is big enough to carry the
+        // information. On this unit it is constant with depth and far from zero
+        // (about 76 reference px), so the upper spot is always the same laser
+        // and du can be signed. On a unit whose beams are coplanar the offset is
+        // nominally zero, vertical position says nothing (CAD handoff, critical
+        // warning 3), and a sign taken from it would be noise. The threshold is
+        // the same tolerance the trajectory check uses below, so there is one
+        // notion of "a vertical offset worth believing".
+        //
+        // This is a limit of SINGLE-FRAME identity, not a permanent one: a
+        // per-laser calibrated u(Z) trajectory, or temporal tracking across a
+        // live sequence, could identify the spots where a still frame cannot.
+        // Refusing the ambiguous case is the conservative choice available here,
+        // not a claim that identity is unknowable.
+        val identityFromVertical =
+            calibration.toReferencePx(dvPx, h) >
+                LaserCalibration.IDENTITY_MIN_DV_REF_FRACTION * calibration.referenceHeightPx
+        val duPx = if (identityFromVertical) {
+            val upper = if (left.v < right.v) left else right
+            val lower = if (left.v < right.v) right else left
+            upper.u - lower.u
+        } else {
+            // Unsigned: above the crossover this equals the signed value, and
+            // below it the branch is refused rather than guessed.
+            kotlin.math.abs(right.u - left.u)
+        }
+
+        // Primary observable, as the calibration declares it. Signed du is
+        // primary for units whose vertical offset does not vary with depth (du
+        // then carries the signal alone, and its sign resolves which side of
+        // the crossover the target is on). The legacy Euclidean fit stays on
+        // the hypotenuse, which is correct for a rolled, coplanar-beam unit.
+        val observedPx = when (calibration.observable) {
+            DepthObservable.SIGNED_DU -> duPx
+            DepthObservable.EUCLIDEAN_SEPARATION -> separationPx
+        }
+        val zGap = calibration.zFromObservable(observedPx, h)
+            ?: return DepthEstimate.invalid(
+                "${calibration.observable.name} ${"%.1f".format(observedPx)}px is outside " +
+                    "the physical model (at/beyond the infinite-depth asymptote)",
+                detection, duPx = duPx, dvPx = dvPx, separationPx = separationPx,
+            )
+        // At/near the crossover the unsigned gap cannot distinguish the
+        // crossed from the uncrossed branch (the gap re-opens with the spots
+        // swapped below it), so identity — and the branch of the inverse —
+        // is ambiguous. The crossover of the CALIBRATED model, not CAD's:
+        // the real unit's crossover sits far from the nominal 50.5 mm.
+        val crossover = if (calibration.calibrated) {
+            calibration.crossoverZMm
+        } else {
+            geometry.crossoverZMm
+        }
+        // Only the UNSIGNED observable is ambiguous here: the hypotenuse
+        // re-opens below the crossover with the spots swapped, so it cannot say
+        // which branch the target is on. Signed du passes through zero instead
+        // of folding, so its sign resolves the branch and the region becomes
+        // measurable rather than refused.
+        // Ambiguous unless du is genuinely signed: the hypotenuse re-opens
+        // below the crossover with the spots swapped, and an unsigned du folds
+        // there too. Only identity-ordered signed du passes through zero.
+        val branchAmbiguous =
+            calibration.observable == DepthObservable.EUCLIDEAN_SEPARATION ||
+                !identityFromVertical
+        val warnings = mutableListOf<String>()
+        if (branchAmbiguous && crossover != null && zGap <= crossover * CROSSOVER_MARGIN) {
+            val why = "depth ${"%.0f".format(zGap)}mm is at/near the " +
+                "${"%.0f".format(crossover)}mm beam crossover; branch ambiguous"
+            if (!alwaysReport) {
+                return DepthEstimate.invalid(why, detection, zGap, duPx, dvPx, separationPx)
+            }
+            warnings += why
+        }
+
+        // Trajectory sanity: measured vertical offset between the spots must
+        // match the calibrated expectation at this depth. Only enforced once
+        // the device is calibrated — nominally the offset is zero but build
+        // tolerance makes the real value large and of either sign.
+        // Compared as MAGNITUDES. The sign of dv depends on which spot is
+        // image-left, which a horizontal mirror swaps — and captures taken with
+        // the preview Flip control on arrive mirrored. Comparing signed values
+        // rejected geometrically perfect frames purely for being mirrored
+        // (measured: dv -76 px against an expected +73 px, tolerance +-24 px).
+        // Orientation is now corrected upstream by unmirrorHorizontally, and du
+        // carries the sign that actually matters, so this check tests the thing
+        // it is really for: whether |dv| lies on the calibrated manifold.
+        val dvRef = calibration.toReferencePx(dvPx, h)
+        // Kept for the uncertainty estimate as well as the check: how far the
+        // pair's vertical offset sits from where the calibration says it
+        // should, in reference px.
+        var dvDeviationPx = 0.0
+        if (calibration.calibrated) {
+            val expected = kotlin.math.abs(calibration.verticalOffsetAtZ(zGap))
+            dvDeviationPx = kotlin.math.abs(dvRef - expected)
+            val tol = 0.05 * calibration.referenceHeightPx
+            if (dvDeviationPx > tol) {
+                val why = "spot vertical offset ${"%.0f".format(dvRef)}px violates " +
+                    "calibrated trajectory (expected ${"%.0f".format(expected)}px)"
+                if (!alwaysReport) {
+                    return DepthEstimate.invalid(
+                        why, detection, zGap, duPx, dvPx, separationPx,
+                    )
+                }
+                warnings += why
+            }
+        }
+
+        // Cross-check: independent single-spot depths, once calibrated.
+        var zL: Double? = null
+        var zR: Double? = null
+        var consistency = 1.0
+        if (calibration.perSpotCalibrated) {
+            zL = calibration.zFromImageLeftU(left.u, w, h)
+            zR = calibration.zFromImageRightU(right.u, w, h)
+            if (zL == null || zR == null) {
+                // A null here means the centroid sits on the unphysical side
+                // of its own calibrated model — not a numeric edge case but a
+                // spot that cannot belong to that laser.
+                val why = "spot position outside its calibrated single-spot " +
+                    "model (left=${zL != null}, right=${zR != null})"
+                if (!alwaysReport) {
+                    return DepthEstimate.invalid(
+                        why, detection, zGap, duPx, dvPx, separationPx,
+                    )
+                }
+                warnings += why
+            }
+            // In always-report mode the null case above no longer returns, so
+            // the cross-check only runs when both single-spot depths exist.
+            if (zL != null && zR != null) {
+                val relSpread = kotlin.math.abs(zL - zR) / zGap
+                if (relSpread > MAX_RELATIVE_DISAGREEMENT) {
+                    val why = "single-spot depths disagree: left=${"%.0f".format(zL)}mm " +
+                        "right=${"%.0f".format(zR)}mm vs gap=${"%.0f".format(zGap)}mm"
+                    if (!alwaysReport) {
+                        return DepthEstimate.invalid(
+                            why, detection, zGap, duPx, dvPx, separationPx,
+                        )
+                    }
+                    warnings += why
+                }
+                consistency = (1.0 - relSpread / MAX_RELATIVE_DISAGREEMENT)
+                    .coerceIn(0.2, 1.0)
+            }
+        }
+
+        if (!calibration.isInRange(zGap)) {
+            val why = "depth ${"%.0f".format(zGap)}mm outside calibrated range " +
+                "${"%.0f".format(calibration.minZMm)}-${"%.0f".format(calibration.maxZMm)}mm"
+            if (!alwaysReport) {
+                return DepthEstimate.invalid(
+                    why, detection, zGap, duPx, dvPx, separationPx,
+                )
+            }
+            warnings += why
+        }
+
+        // --- Uncertainty, then confidence from it ---------------------------
+        // Confidence is derived from an estimated error in MILLIMETRES rather
+        // than being a product of unitless fudge factors. That makes it
+        // checkable: if the reported sigma is honest, about two thirds of
+        // readings should land within one sigma of truth.
+        val sigma = uncertaintyMm(
+            zGap = zGap,
+            dvRefDeviationPx = dvDeviationPx,
+            detectionConfidence = detection.confidence,
+            consistency = consistency,
+            warningCount = warnings.size,
+        )
+        val confidence = (SIGMA_REFERENCE_MM / (SIGMA_REFERENCE_MM + sigma))
+            .coerceIn(0.0, 1.0)
+
+        return DepthEstimate(
+            depthMm = zGap,
+            confidence = confidence,
+            leftCentroid = left,
+            rightCentroid = right,
+            valid = true,
+            reasonIfInvalid = null,
+            warnings = warnings,
+            uncertaintyMm = sigma,
+            zGapMm = zGap,
+            duPx = duPx,
+            dvPx = dvPx,
+            separationPx = separationPx,
+            zImageLeftMm = zL,
+            zImageRightMm = zR,
+            beamsCrossed = true,
+        )
+    }
+
+    /**
+     * 1-sigma depth uncertainty, in mm, combining everything that is actually
+     * known about a single reading.
+     *
+     * Two independent error sources are added in quadrature, then inflated by
+     * three factors that say how much the frame should be believed:
+     *
+     * 1. MODEL — [LaserCalibration.modelRmseMm], the fit's own held-out RMSE
+     *    (0.77 mm on the current calibration). A floor: a reading cannot beat
+     *    the curve it is read from.
+     * 2. GEOMETRY — assumed centroid noise ([CENTROID_NOISE_PX]) times
+     *    [LaserCalibration.sensitivityMmPerPx] at this depth. This is what
+     *    makes a 130 mm reading inherently coarser than a 25 mm one: the same
+     *    1 px of centroid noise is worth 0.07 mm up close and 1.31 mm far out.
+     *    The 1 px figure comes from measured repeatability on a clamped rig,
+     *    where du varied 0.13-4.69 px between repeats at one standoff.
+     * 3. VERTICAL-OFFSET AGREEMENT — how far |dv| sits from the calibrated
+     *    trajectory. On good data that deviation is under 2 px, so a frame
+     *    tens of px off is probably not showing the true beam pair, and its
+     *    depth deserves proportionally less trust.
+     * 4. DETECTION QUALITY — the pair score mapped to 0..1. A weak pair is
+     *    more likely to be the wrong two blobs.
+     * 5. UNMET CHECKS — each warning doubles sigma. A reading produced despite
+     *    failing a geometric test is reported, but not as an equal.
+     */
+    private fun uncertaintyMm(
+        zGap: Double,
+        dvRefDeviationPx: Double,
+        detectionConfidence: Double,
+        consistency: Double,
+        warningCount: Int,
+    ): Double {
+        val model = calibration.modelRmseMm
+        val geometric = CENTROID_NOISE_PX * calibration.sensitivityMmPerPx(zGap)
+        val base = kotlin.math.sqrt(model * model + geometric * geometric)
+
+        val dvFactor = 1.0 + (dvRefDeviationPx / DV_DEVIATION_SCALE_PX).let { it * it }
+        val detFactor = 1.0 + DETECTION_PENALTY * (1.0 - detectionConfidence.coerceIn(0.0, 1.0))
+        val consistencyFactor = if (consistency <= 0.0) 1.0 else 1.0 / consistency
+        val warningFactor = Math.pow(2.0, warningCount.toDouble())
+
+        return base * dvFactor * detFactor * consistencyFactor * warningFactor
+    }
+
+    companion object {
+        /**
+         * Sigma at which reported confidence is 0.5, mm. Chosen so the number
+         * reads intuitively: confidence 0.5 means "expect about a millimetre",
+         * 0.8 means "expect about a quarter of one".
+         */
+        const val SIGMA_REFERENCE_MM = 1.0
+
+        /**
+         * Assumed 1-sigma centroid noise on the observable, reference px.
+         * Measured on a clamped rig: du repeated to 0.13-4.69 px across
+         * distance groups, most under 2 px.
+         */
+        const val CENTROID_NOISE_PX = 1.0
+
+        /**
+         * |dv| deviation, reference px, at which uncertainty doubles. The
+         * current fit tracks |dv| to 1.87 px worst case, so 10 px is well
+         * outside honest measurement noise.
+         */
+        const val DV_DEVIATION_SCALE_PX = 10.0
+
+        /**
+         * How much a zero-confidence detection inflates sigma.
+         *
+         * Tuned against coverage: at 2.0, with the previous score mapping,
+         * 100% of readings on the 2026-08-27 sweep fell inside their own
+         * sigma — an uncertainty that never gets caught out is too wide to be
+         * useful. A well-calibrated sigma should contain about 68%.
+         */
+        const val DETECTION_PENALTY = 1.0
+
+        /** Max |zLeft - zRight| / zGap before the estimate is rejected. */
+        const val MAX_RELATIVE_DISAGREEMENT = 0.25
+
+        /**
+         * Reject depths within 10% above the beam crossover: gap resolution
+         * is excellent there, but the unsigned gap cannot tell which side of
+         * the crossover the target is on.
+         */
+        const val CROSSOVER_MARGIN = 1.1
+
+    }
+}
+

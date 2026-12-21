@@ -1,0 +1,56 @@
+{
+  "cli": {
+    "version": ">= 18.3.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "bun": "1.3.0"
+    },
+    "preview": {
+      "channel": "preview",
+      "autoIncrement": true,
+      "bun": "1.3.0",
+      "android": {
+        "distribution": "internal"
+      },
+      "ios": {
+        "distribution": "store",
+        "image": "macos-tahoe-26.5-xcode-26.6"
+      }
+    },
+    "customer-vip": {
+      "channel": "customer-vip",
+      "autoIncrement": true,
+      "bun": "1.3.0",
+      "env": {
+        "EXPO_PUBLIC_UPDATE_CHANNEL": "customer-vip"
+      },
+      "android": {
+        "distribution": "internal"
+      }
+    },
+    "production": {
+      "channel": "production",
+      "autoIncrement": true,
+      "bun": "1.3.0",
+      "ios": {
+        "image": "macos-tahoe-26.5-xcode-26.6"
+      }
+    }
+  },
+  "submit": {
+    "preview": {
+      "ios": {
+        "ascAppId": "6776370340"
+      }
+    },
+    "production": {
+      "ios": {
+        "ascAppId": "6776370340"
+      }
+    }
+  }
+}

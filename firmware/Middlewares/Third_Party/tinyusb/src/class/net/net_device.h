@@ -79,6 +79,9 @@ void tud_network_recv_renew(void);
 // poll network driver for its ability to accept another packet to transmit
 bool tud_network_can_xmit(uint16_t size);
 
+// NCM only (BrakeWise Plus): cap datagrams per IN NTB; 0 = no cap.
+void tud_network_ncm_limit_datagrams(uint16_t max_datagrams);
+
 // if network_can_xmit() returns true, network_xmit() can be called once
 void tud_network_xmit(void *ref, uint16_t arg);
 

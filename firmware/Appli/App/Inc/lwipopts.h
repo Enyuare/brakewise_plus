@@ -2,8 +2,9 @@
   * @file    lwipopts.h
   * @brief   lwIP options for the BrakeWise Plus USB network (CDC-NCM).
   *
-  * Bare metal (NO_SYS), IPv4 only, one netif (the USB link), TCP for the
-  * HTTP/MJPEG server, UDP for the DHCP and DNS servers.
+  * Bare metal (NO_SYS), IPv4 only, one netif (the USB link), UDP only:
+  * the app link on port 5005 (net_app.h) and the DHCP and DNS servers.
+  * No TCP from fw 3.7.2 (HTTP was removed in 3.7.0).
   */
 #ifndef LWIPOPTS_H__
 #define LWIPOPTS_H__
@@ -33,7 +34,7 @@ extern unsigned char g_lwip_heap[];
 #define LWIP_ACD                        0
 #define LWIP_ICMP                       1
 #define LWIP_UDP                        1
-#define LWIP_TCP                        1
+#define LWIP_TCP                        0
 #define LWIP_IPV4                       1
 #define LWIP_IPV6                       0
 #define LWIP_DNS                        0
@@ -41,13 +42,6 @@ extern unsigned char g_lwip_heap[];
 #define ETH_PAD_SIZE                    0
 #define LWIP_IP_ACCEPT_UDP_PORT(p)      ((p) == PP_NTOHS(67))
 
-#define TCP_MSS                         (1500 - 20 - 20)
-#define TCP_SND_BUF                     (6 * TCP_MSS)
-#define TCP_SND_QUEUELEN                (4 * TCP_SND_BUF / TCP_MSS)
-#define TCP_WND                         (4 * TCP_MSS)
-#define MEMP_NUM_TCP_PCB                12  /* 8 HTTP + TIME_WAIT headroom */
-#define MEMP_NUM_TCP_PCB_LISTEN         2
-#define MEMP_NUM_TCP_SEG                64  /* each stream may queue TCP_SND_QUEUELEN (24) */
 #define MEMP_NUM_UDP_PCB                4
 #define PBUF_POOL_SIZE                  12
 

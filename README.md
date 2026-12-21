@@ -6,9 +6,10 @@ connects to a phone, tablet or computer over one USB-C cable.
 
 | Folder | What it is |
 |---|---|
-| [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.6.0): Boot, Appli and ExtMemLoader |
-| [`android_app/`](android_app/) | Android tablet app (Kotlin, Jetpack Compose) |
-| [`ios_app/`](ios_app/) | iPhone app (SwiftUI, built on a Mac) |
+| [`firmware/`](firmware/) | STM32H7S3 firmware (version 3.7.13): Boot (with USB update), Appli and ExtMemLoader |
+| [`mobile_inspection_app/`](mobile_inspection_app/) | BrakeWise inspection app 1.4.6 (Expo / React Native, Android and iPhone); the app is in `apps/mobile-inspection` |
+| [`android_app/`](android_app/) | Older Android tablet app (Kotlin, Jetpack Compose) |
+| [`ios_app/`](ios_app/) | Older iPhone app (SwiftUI); still uses HTTP, so it does not work with firmware 3.7.x |
 
 Each folder has its own README with the full details.
 
@@ -25,27 +26,25 @@ The board appears to the host as one composite USB device. No driver is
 needed:
 
 - **USB network (CDC-NCM):** the board is `192.168.7.1` and gives the host
-  an address by DHCP. It serves video and pictures over HTTP **to the
-  BrakeWise apps only**: the apps use `/stream`, `/still` and
-  `/capture.jpg`, `/tread.events`, `/status.json`, `/camera`, `/led` and
-  `/button`. From firmware 3.6.0 there is no browser viewer page, and every
-  request must carry an `X-BrakeWise-Key` header that is built into the
-  apps, so the tool cannot be viewed by typing the address into a browser.
-  This keeps users in the apps; it is not a security boundary, since the key
-  ships inside the apps.
-- **USB MIDI:** tool events go out on CC 16 (tread depth, picture ready,
-  button menu). Commands come in on CC 17 and CC 19–23 (lights, lens,
-  telemetry rate, button choice). SysEx carries storage, telemetry, picture
-  and measurement events. The Android app uses MIDI; the iPhone app uses
-  HTTP only.
+  an address by DHCP. From firmware 3.7.0 there is no HTTP: the apps talk to
+  the tool over **UDP port 5005** (live video, pictures, button events, light,
+  lens and status commands). An app starts with a `HELLO` that carries the
+  app key built into the apps; the tool talks to one app at a time. Live
+  video is 640x480, pictures are 1280x720. Apps that use HTTP need firmware
+  3.6.x.
+- **USB MIDI:** "BrakeWise Plus Tool". Tool events go out on CC 16 (tread
+  depth, picture ready, button menu). Commands come in on CC 17 and CC 19-23
+  (lights, lens, telemetry rate, button choice). SysEx carries storage,
+  telemetry (live tread depth, 20 per second), picture and measurement events.
 
-**Tool button:** a press opens a prompt in the app or web page with three
+**Tool button:** a press opens a prompt in the app with three
 choices: switch camera, take picture or record tread depth. If no host is
 connected, the button switches the lens.
 
 The full protocol is in
 [`firmware/APP_INTERFACE_BRAKEWISE_PLUS.md`](firmware/APP_INTERFACE_BRAKEWISE_PLUS.md)
-and in the Interface Control Document v1.3 (fw 3.6.0).
+and in the Interface Control Document v1.3 (written for fw 3.6.0; the HTTP
+parts are replaced by the UDP link).
 
 ## Firmware
 
@@ -72,13 +71,41 @@ reset (`mode=UR`), and at 100 kHz on the current boards. If it reports "No
 STM32 target found", run the command again. The same steps are VS Code tasks
 in `firmware/.vscode/tasks.json`.
 
-**LED wiring:** all boards have the LED rework, so the firmware drives
-logical LED 1 (the apps' CC17 / `/led?ch=1`) from the LED_PWM_2 pad and
-LED 2 from the LED_PWM pad. This mapping is fixed for every board in
-`BoardIO_SetLedPercent` (`firmware/Appli/App/Src/board_io.c`); the apps just
-use LED 1 and LED 2 and need no change.
+**Firmware update over USB:** hold the tool button while plugging in the
+tool. It appears as `cafe:4003` "BrakeWise Plus Tool Update"; then
 
-## Android app
+```
+dfu-util -d cafe:4003 -a 0 -D Appli/build/BrakeWise_Plus_Appli.bin -R
+```
+
+(make the `.bin` with `arm-none-eabi-objcopy -O binary Appli/build/BrakeWise_Plus_Appli.elf Appli/build/BrakeWise_Plus_Appli.bin`).
+SWD is only needed for the bootloader or a blank board (`freq=50` if 100 fails).
+
+**LED wiring:** most boards have the LED rework (light on the LED_PWM_2
+pad), so logical LED 1 (the apps' CC 17) drives LED_PWM_2. Boards without
+the rework are listed by chip UID in `k_no_led_rework_uids` in
+`firmware/Appli/App/Src/board_io.c` (fw 3.7.13); on those LED 1 drives the
+LED_PWM pad.
+
+**Bench scripts:** `firmware/benchmarks/stream_fps/` has the UDP link test
+(`udp_link_test.py`), frame-rate tools and their results.
+
+## BrakeWise inspection app (Expo)
+
+```
+cd mobile_inspection_app
+bun install
+cd apps/mobile-inspection
+bun run build:android
+```
+
+See `mobile_inspection_app/README.md` and `apps/mobile-inspection/CLAUDE.md`.
+Version 1.4.6 uses the UDP link (`BoardUdp.kt` / `BoardUdp.swift`), saves
+pictures uncropped at 1280x720, has light buttons (Off/25/50/75/100 %) and
+shows the live tread depth over MIDI. Tested on the Android tablet; the
+Swift side has not been compiled yet.
+
+## Older Android app
 
 Needs the Android SDK (path in `android_app/local.properties`, never
 committed) and a JDK, for example the one bundled with Android Studio.
@@ -94,7 +121,7 @@ The tablet needs USB host, MIDI support and USB network support for the
 tool's CDC-NCM interface. Pictures are saved to Photos under
 `Pictures/BrakeWise`.
 
-## iPhone app
+## Older iPhone app
 
 Needs a Mac with Xcode 15 or newer and XcodeGen. Follow the steps in
 [`ios_app/README.md`](ios_app/README.md). The app needs firmware 3.5.0 or
@@ -102,8 +129,10 @@ later for the button prompt.
 
 ## Status
 
-- Firmware 3.6.0 (apps only, no browser viewer) runs on the first V1 boards;
-  3.5.1 added the per-board LED swap, 3.6.0 the app-key gate. Bring-up
-  results are in the BrakeWise V1 Main PCB test report (SN001) on Confluence.
-- The Android app is tested on the tablet with the board.
-- The iPhone app has not yet been built or tested.
+- Firmware 3.7.13 (UDP only, USB update in the bootloader) runs on the V1
+  tools. Bring-up results are in the BrakeWise V1 Main PCB test report
+  (SN001) on Confluence.
+- The Expo inspection app 1.4.6 is tested on the Android tablet with the tool.
+- The older Kotlin app was moved to UDP but not tested on the tablet.
+- The older iPhone app still uses HTTP and has not been built or tested.
+- The IMU (ICM-42686-P) is on the board but not tested yet.

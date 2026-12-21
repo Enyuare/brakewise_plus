@@ -56,14 +56,25 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
 
+# BrakeWise Plus: USB update mode (DFU) in the bootloader, see Core/Inc/usb_dfu.h
+set(TUSB_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../Middlewares/Third_Party/tinyusb)
+
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
+    ${TUSB_ROOT}/src
 )
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/usb_dfu.c
+    ${TUSB_ROOT}/src/tusb.c
+    ${TUSB_ROOT}/src/common/tusb_fifo.c
+    ${TUSB_ROOT}/src/device/usbd.c
+    ${TUSB_ROOT}/src/class/dfu/dfu_device.c
+    ${TUSB_ROOT}/src/portable/synopsys/dwc2/dcd_dwc2.c
+    ${TUSB_ROOT}/src/portable/synopsys/dwc2/dwc2_common.c
 )
 
 # Link directories setup

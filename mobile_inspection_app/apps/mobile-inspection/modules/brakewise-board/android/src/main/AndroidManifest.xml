@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!--
+    The BrakeWise Plus tool is a USB network adapter (CDC-NCM, tool =
+    192.168.7.1) with no internet. The module requests that network and binds
+    its own connections to it (BoardLink.kt).
+  -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+</manifest>

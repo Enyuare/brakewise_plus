@@ -167,8 +167,8 @@ typedef struct
  * is firmware that knows about on-board calibration storage.
  */
 #define TREAD_SYSEX_FW_VERSION_MAJOR 3U
-#define TREAD_SYSEX_FW_VERSION_MINOR 6U
-#define TREAD_SYSEX_FW_VERSION_PATCH 0U
+#define TREAD_SYSEX_FW_VERSION_MINOR 7U
+#define TREAD_SYSEX_FW_VERSION_PATCH 13U
 
 /*--------------------------------------------------------------------+
  * Septet packing

@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BrakeWise Brake Wheel Artwork Preview</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --brand-primary: #00aeef;
+        --brand-primary-dark: #0090c4;
+        --brand-header: #1a1a2e;
+        --brand-bg: #f8fafc;
+        --brand-card: #ffffff;
+        --brand-text: #1e293b;
+        --brand-text-secondary: #64748b;
+        --brand-text-tertiary: #94a3b8;
+        --brand-border: #e2e8f0;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        min-width: 320px;
+        min-height: 100vh;
+        margin: 0;
+        background:
+          radial-gradient(circle at 15% 8%, rgba(0, 174, 239, 0.15), transparent 28rem),
+          linear-gradient(145deg, #eef3f8 0%, #dfe7ef 100%);
+        color: var(--brand-text);
+        font-family:
+          Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", sans-serif;
+      }
+
+      button {
+        font: inherit;
+      }
+
+      .prototype-page {
+        display: grid;
+        min-height: 100vh;
+        place-items: center;
+        padding: 36px 20px;
+      }
+
+      .prototype-grid {
+        display: grid;
+        width: min(100%, 850px);
+        grid-template-columns: minmax(320px, 480px) minmax(250px, 330px);
+        gap: 28px;
+        align-items: center;
+      }
+
+      .prototype-label {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 12px;
+        padding: 0 4px;
+        color: #475569;
+        font-size: 12px;
+        font-weight: 750;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .prototype-label span:last-child {
+        color: var(--brand-text-secondary);
+        font-weight: 650;
+        letter-spacing: 0;
+        text-transform: none;
+      }
+
+      .app-shell {
+        overflow: hidden;
+        width: 100%;
+        border: 1px solid rgba(148, 163, 184, 0.42);
+        border-radius: 26px;
+        background: var(--brand-bg);
+        box-shadow:
+          0 30px 70px rgba(15, 23, 42, 0.18),
+          0 4px 14px rgba(15, 23, 42, 0.08);
+      }
+
+      .app-header {
+        display: grid;
+        min-height: 68px;
+        grid-template-columns: 50px 1fr 50px;
+        align-items: center;
+        padding: 8px 12px;
+        background: var(--brand-header);
+        color: white;
+      }
+
+      .back-button {
+        display: grid;
+        width: 42px;
+        height: 42px;
+        place-items: center;
+        border: 0;
+        border-radius: 12px;
+        background: transparent;
+        color: white;
+        cursor: pointer;
+        font-size: 28px;
+      }
+
+      .header-title {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 750;
+        text-align: center;
+      }
+
+      .screen-content {
+        padding: 19px 24px 25px;
+      }
+
+      .vehicle-context {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        margin-bottom: 12px;
+        text-align: center;
+      }
+
+      .vehicle-context strong {
+        display: block;
+        font-size: 22px;
+        letter-spacing: -0.025em;
+      }
+
+      .vehicle-context span {
+        display: block;
+        margin-top: 3px;
+        color: var(--brand-text-secondary);
+        font-size: 10px;
+      }
+
+      .vehicle-make {
+        margin: -4px 0 12px;
+        color: var(--brand-text-secondary);
+        font-size: 12px;
+        text-align: center;
+      }
+
+      .instruction {
+        margin: 0 0 8px;
+        color: var(--brand-text-secondary);
+        font-size: 13px;
+        text-align: center;
+      }
+
+      .segment {
+        display: grid;
+        width: 244px;
+        grid-template-columns: 1fr 1fr;
+        gap: 2px;
+        margin: 0 auto 9px;
+        padding: 4px;
+        border: 1px solid var(--brand-border);
+        border-radius: 12px;
+        background: #e2e8f0;
+      }
+
+      .segment span {
+        padding: 7px 12px;
+        border-radius: 8px;
+        color: var(--brand-text-secondary);
+        font-size: 12px;
+        font-weight: 700;
+        text-align: center;
+      }
+
+      .segment .active {
+        background: var(--brand-primary);
+        color: white;
+        box-shadow: 0 3px 8px rgba(0, 174, 239, 0.24);
+      }
+
+      .progress {
+        margin-bottom: 10px;
+        padding: 7px 12px;
+        border: 1px solid #e5e7eb;
+        border-radius: 9px;
+        background: white;
+        color: var(--brand-header);
+        font-size: 13px;
+        font-weight: 600;
+        text-align: center;
+        box-shadow: 0 3px 8px rgba(15, 23, 42, 0.04);
+      }
+
+      .vehicle-stage {
+        position: relative;
+        display: grid;
+        min-height: 340px;
+        grid-template-columns: 1fr 86px 1fr;
+        grid-template-rows: 1fr 1fr;
+        align-items: center;
+      }
+
+      .wheel-button {
+        display: flex;
+        min-width: 0;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        border: 0;
+        background: transparent;
+        color: var(--brand-text-secondary);
+        cursor: pointer;
+      }
+
+      .wheel-art-wrap {
+        position: relative;
+        display: grid;
+        width: 106px;
+        height: 106px;
+        place-items: center;
+        border: 2px solid transparent;
+        border-radius: 50%;
+        transition:
+          transform 140ms ease,
+          filter 140ms ease;
+      }
+
+      .wheel-button:hover .wheel-art-wrap,
+      .wheel-button:focus-visible .wheel-art-wrap {
+        filter: drop-shadow(0 9px 12px rgba(15, 23, 42, 0.18));
+        transform: translateY(-2px);
+      }
+
+      .wheel-button:active .wheel-art-wrap {
+        transform: scale(0.97);
+      }
+
+      .wheel-button.is-selected .wheel-art-wrap {
+        filter: drop-shadow(0 8px 13px rgba(0, 174, 239, 0.28));
+      }
+
+      .wheel-button.is-selected .wheel-art-wrap::after {
+        position: absolute;
+        width: 100px;
+        height: 100px;
+        border: 2px solid rgba(0, 174, 239, 0.56);
+        border-radius: 50%;
+        content: "";
+      }
+
+      .wheel-art {
+        display: block;
+        width: 96px;
+        height: 96px;
+      }
+
+      .wheel-name {
+        margin-top: 4px;
+        font-size: 11px;
+        font-weight: 650;
+      }
+
+      .wheel-button.is-selected .wheel-name {
+        color: #04759f;
+      }
+
+      .car {
+        grid-column: 2;
+        grid-row: 1 / 3;
+        justify-self: center;
+        width: 66px;
+        height: 126px;
+        fill: var(--brand-text-secondary);
+        opacity: 0.87;
+      }
+
+      .detail-card {
+        padding: 24px 22px 22px;
+        border: 1px solid rgba(148, 163, 184, 0.42);
+        border-radius: 22px;
+        background: rgba(255, 255, 255, 0.9);
+        box-shadow: 0 22px 50px rgba(15, 23, 42, 0.13);
+        backdrop-filter: blur(12px);
+      }
+
+      .detail-eyebrow {
+        margin: 0 0 4px;
+        color: var(--brand-primary-dark);
+        font-size: 10px;
+        font-weight: 850;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .detail-card h1 {
+        margin: 0;
+        font-size: 23px;
+        letter-spacing: -0.035em;
+      }
+
+      .detail-copy {
+        margin: 8px 0 16px;
+        color: var(--brand-text-secondary);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .large-wheel-stage {
+        display: grid;
+        min-height: 248px;
+        place-items: center;
+        border: 1px solid var(--brand-border);
+        border-radius: 16px;
+        background:
+          radial-gradient(circle, rgba(0, 174, 239, 0.09), transparent 58%),
+          var(--brand-bg);
+      }
+
+      .large-wheel-stage .wheel-art {
+        width: 210px;
+        height: 210px;
+        filter: drop-shadow(0 15px 14px rgba(15, 23, 42, 0.22));
+      }
+
+      .design-notes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 14px;
+      }
+
+      .design-notes span {
+        padding: 5px 8px;
+        border: 1px solid rgba(0, 174, 239, 0.18);
+        border-radius: 999px;
+        background: #effaff;
+        color: #075e7e;
+        font-size: 9px;
+        font-weight: 750;
+      }
+
+      .selection-status {
+        min-height: 17px;
+        margin: 13px 0 0;
+        color: var(--brand-text-secondary);
+        font-size: 10px;
+        line-height: 1.5;
+        text-align: center;
+      }
+
+      button:focus-visible {
+        outline: 3px solid rgba(0, 174, 239, 0.32);
+        outline-offset: 2px;
+      }
+
+      @media (max-width: 780px) {
+        .prototype-page {
+          padding: 22px 16px;
+        }
+
+        .prototype-grid {
+          max-width: 480px;
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 520px) {
+        .prototype-page {
+          display: block;
+          padding: 0;
+        }
+
+        .prototype-label,
+        .detail-card {
+          display: none;
+        }
+
+        .app-shell {
+          min-height: 100vh;
+          border: 0;
+          border-radius: 0;
+          box-shadow: none;
+        }
+
+        .screen-content {
+          padding-right: 18px;
+          padding-left: 18px;
+        }
+
+        .wheel-art-wrap {
+          width: 96px;
+          height: 96px;
+        }
+
+        .wheel-art {
+          width: 88px;
+          height: 88px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Shared artwork definitions. The wheel symbol is intentionally SVG-only so it can
+         be translated directly to react-native-svg after the design is approved. -->
+    <svg width="0" height="0" aria-hidden="true" style="position: absolute">
+      <defs>
+        <radialGradient id="tireRubber" cx="38%" cy="32%" r="70%">
+          <stop offset="0" stop-color="#4a4f54" />
+          <stop offset="0.5" stop-color="#292c30" />
+          <stop offset="1" stop-color="#15171a" />
+        </radialGradient>
+        <radialGradient id="rotorMetal" cx="38%" cy="32%" r="70%">
+          <stop offset="0" stop-color="#d5d9dc" />
+          <stop offset="0.5" stop-color="#8d959c" />
+          <stop offset="1" stop-color="#515860" />
+        </radialGradient>
+        <linearGradient id="rimMetal" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#eef2f5" />
+          <stop offset="0.46" stop-color="#9ba4ac" />
+          <stop offset="1" stop-color="#59616a" />
+        </linearGradient>
+        <linearGradient id="spokeMetal" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#f4f7f9" />
+          <stop offset="0.42" stop-color="#aeb7bf" />
+          <stop offset="1" stop-color="#606973" />
+        </linearGradient>
+        <filter id="wheelInset" x="-20%" y="-20%" width="140%" height="140%">
+          <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.4" />
+        </filter>
+        <path
+          id="splitSpoke"
+          d="M56.8 53.7 L48.8 29.7 Q52.8 27.7 57.2 27.2 L59.2 52.5 Z M63.2 53.7 L71.2 29.7 Q67.2 27.7 62.8 27.2 L60.8 52.5 Z"
+        />
+        <symbol id="brakeWheel" viewBox="0 0 120 120">
+          <!-- Treaded shoulder and rounded sidewall -->
+          <circle cx="60" cy="60" r="54" fill="#202327" stroke="#111315" stroke-width="2" />
+          <circle
+            cx="60"
+            cy="60"
+            r="51.5"
+            fill="none"
+            stroke="#697178"
+            stroke-width="6"
+            stroke-dasharray="3 5"
+            opacity="0.72"
+          />
+          <circle cx="60" cy="60" r="47.5" fill="url(#tireRubber)" stroke="#4f555b" stroke-width="1.5" />
+          <circle cx="60" cy="60" r="42" fill="none" stroke="#747b82" stroke-width="1" opacity="0.5" />
+          <circle cx="60" cy="60" r="39.2" fill="#1d2024" stroke="#0f1113" stroke-width="2" />
+
+          <!-- Sidewall detail makes the silhouette read as a real tire at small sizes. -->
+          <path
+            d="M24.5 43 A40 40 0 0 1 43 24.5 M77 24.8 A40 40 0 0 1 95 43 M95.5 77 A40 40 0 0 1 77 95.5 M43 95.5 A40 40 0 0 1 24.5 77"
+            fill="none"
+            stroke="#8a9299"
+            stroke-width="1.3"
+            stroke-linecap="round"
+            opacity="0.42"
+          />
+          <path
+            d="M31 37 A38 38 0 0 1 39 29 M81 29 A38 38 0 0 1 89 37 M89 83 A38 38 0 0 1 81 91 M39 91 A38 38 0 0 1 31 83"
+            fill="none"
+            stroke="#0c0e10"
+            stroke-width="2"
+            stroke-linecap="round"
+            opacity="0.8"
+          />
+
+          <!-- Brake rotor and the blue caliper remain visible behind the alloy spokes. -->
+          <circle cx="60" cy="60" r="32.5" fill="url(#rotorMetal)" stroke="#d8dde1" stroke-width="1.2" />
+          <circle cx="60" cy="60" r="27" fill="none" stroke="#4c545c" stroke-width="1.2" opacity="0.8" />
+          <g fill="#4e565d" opacity="0.9">
+            <circle cx="60" cy="33" r="1.7" />
+            <circle cx="79.1" cy="40.9" r="1.7" />
+            <circle cx="87" cy="60" r="1.7" />
+            <circle cx="79.1" cy="79.1" r="1.7" />
+            <circle cx="60" cy="87" r="1.7" />
+            <circle cx="40.9" cy="79.1" r="1.7" />
+            <circle cx="33" cy="60" r="1.7" />
+            <circle cx="40.9" cy="40.9" r="1.7" />
+          </g>
+          <path
+            d="M83.5 42.5 C91 44.5 94 51 93.2 61.5 C92.5 69.8 89.4 75.3 83.6 77.8 L78.3 71.8 C82.1 67.5 83.7 52.4 78.5 47.2 Z"
+            fill="#00aeef"
+            stroke="#83dcfb"
+            stroke-width="1.2"
+            filter="url(#wheelInset)"
+          />
+          <path d="M84 49.5 C87.5 54 87.5 66.5 84 71" fill="none" stroke="#007ba8" stroke-width="2" stroke-linecap="round" />
+
+          <!-- Five paired spokes add recognizable wheel structure without becoming noisy at 80px. -->
+          <circle cx="60" cy="60" r="29.5" fill="#30363c" stroke="#bec6cc" stroke-width="1" />
+          <g fill="url(#spokeMetal)" stroke="#626b73" stroke-width="0.7" stroke-linejoin="round">
+            <use href="#splitSpoke" />
+            <use href="#splitSpoke" transform="rotate(72 60 60)" />
+            <use href="#splitSpoke" transform="rotate(144 60 60)" />
+            <use href="#splitSpoke" transform="rotate(216 60 60)" />
+            <use href="#splitSpoke" transform="rotate(288 60 60)" />
+          </g>
+          <circle cx="60" cy="60" r="11.5" fill="url(#rimMetal)" stroke="#e1e6e9" stroke-width="1.2" />
+          <g fill="#3c444b" stroke="#d3d9dd" stroke-width="0.45">
+            <circle cx="60" cy="52.5" r="1.7" />
+            <circle cx="67.1" cy="57.7" r="1.7" />
+            <circle cx="64.4" cy="66.1" r="1.7" />
+            <circle cx="55.6" cy="66.1" r="1.7" />
+            <circle cx="52.9" cy="57.7" r="1.7" />
+          </g>
+          <circle cx="60" cy="60" r="5" fill="#26323a" stroke="#00aeef" stroke-width="2" />
+          <circle cx="58.5" cy="58.5" r="1.3" fill="#8ee3ff" opacity="0.9" />
+        </symbol>
+      </defs>
+    </svg>
+
+    <main class="prototype-page">
+      <div class="prototype-grid">
+        <section>
+          <div class="prototype-label">
+            <span>BrakeWise artwork mockup</span>
+            <span>Wheel shown at app size</span>
+          </div>
+          <div class="app-shell" aria-label="Brake inspection wheel artwork in context">
+            <header class="app-header">
+              <button class="back-button" type="button" aria-label="Go back">‹</button>
+              <p class="header-title">Brake Inspection</p>
+              <span aria-hidden="true"></span>
+            </header>
+
+            <div class="screen-content">
+              <div class="vehicle-context">
+                <div>
+                  <strong>UNIT-42</strong>
+                  <span>Tap to edit</span>
+                </div>
+                <div>
+                  <strong>ABC123</strong>
+                  <span>Tap to edit</span>
+                </div>
+              </div>
+              <p class="vehicle-make">Toyota</p>
+              <p class="instruction">Tap a wheel to capture a photo</p>
+              <div class="segment" aria-label="Inspection type">
+                <span class="active">Brakes</span>
+                <span>Treads</span>
+              </div>
+              <div class="progress">0 of 4 brakes inspected</div>
+
+              <div class="vehicle-stage">
+                <button class="wheel-button" type="button" data-wheel="Driver Front" aria-label="Capture Driver Front photo">
+                  <span class="wheel-art-wrap">
+                    <svg class="wheel-art" viewBox="0 0 120 120" aria-hidden="true"><use href="#brakeWheel" /></svg>
+                  </span>
+                  <span class="wheel-name">Driver Front</span>
+                </button>
+                <button class="wheel-button" type="button" data-wheel="Passenger Front" aria-label="Capture Passenger Front photo">
+                  <span class="wheel-art-wrap">
+                    <svg class="wheel-art" viewBox="0 0 120 120" aria-hidden="true"><use href="#brakeWheel" /></svg>
+                  </span>
+                  <span class="wheel-name">Passenger Front</span>
+                </button>
+
+                <svg class="car" viewBox="0 0 47.032 47.032" aria-label="Top view of vehicle">
+                  <path d="M29.395,0H17.636c-3.117,0-5.643,3.467-5.643,6.584v34.804c0,3.116,2.526,5.644,5.643,5.644h11.759c3.116,0,5.644-2.527,5.644-5.644V6.584C35.037,3.467,32.511,0,29.395,0z M34.05,14.188v11.665l-2.729,0.351v-4.806L34.05,14.188z M32.618,10.773c-1.016,3.9-2.219,8.51-2.219,8.51H16.631l-2.222-8.51C14.41,10.773,23.293,7.755,32.618,10.773z M15.741,21.713v4.492l-2.73-0.349V14.502L15.741,21.713z M13.011,37.938V27.579l2.73,0.343v8.196L13.011,37.938z M14.568,40.882l2.218-3.336h13.771l2.219,3.336H14.568z M31.321,35.805v-7.872l2.729-0.355v10.048L31.321,35.805z" />
+                </svg>
+
+                <button class="wheel-button" type="button" data-wheel="Driver Rear" aria-label="Capture Driver Rear photo">
+                  <span class="wheel-art-wrap">
+                    <svg class="wheel-art" viewBox="0 0 120 120" aria-hidden="true"><use href="#brakeWheel" /></svg>
+                  </span>
+                  <span class="wheel-name">Driver Rear</span>
+                </button>
+                <button class="wheel-button" type="button" data-wheel="Passenger Rear" aria-label="Capture Passenger Rear photo">
+                  <span class="wheel-art-wrap">
+                    <svg class="wheel-art" viewBox="0 0 120 120" aria-hidden="true"><use href="#brakeWheel" /></svg>
+                  </span>
+                  <span class="wheel-name">Passenger Rear</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside class="detail-card" aria-label="Enlarged brake wheel artwork">
+          <p class="detail-eyebrow">Proposed artwork</p>
+          <h1>Side-view brake wheel</h1>
+          <p class="detail-copy">
+            A treaded tire, vented rotor, paired alloy spokes, lug nuts, and a BrakeWise-blue caliper replace the generic ring.
+          </p>
+          <div class="large-wheel-stage">
+            <svg class="wheel-art" viewBox="0 0 120 120" role="img" aria-label="Side view of a tire and alloy wheel with a blue brake caliper">
+              <use href="#brakeWheel" />
+            </svg>
+          </div>
+          <div class="design-notes" aria-hidden="true">
+            <span>Tread shoulder</span>
+            <span>Brake rotor</span>
+            <span>Blue caliper</span>
+            <span>Alloy spokes</span>
+          </div>
+          <p class="selection-status" id="selectionStatus" role="status">
+            Click a wheel to preview its touch state.
+          </p>
+        </aside>
+      </div>
+    </main>
+
+    <script>
+      const wheelButtons = [...document.querySelectorAll(".wheel-button")];
+      const selectionStatus = document.querySelector("#selectionStatus");
+
+      wheelButtons.forEach((button) => {
+        button.addEventListener("click", () => {
+          wheelButtons.forEach((candidate) => candidate.classList.remove("is-selected"));
+          button.classList.add("is-selected");
+          selectionStatus.textContent = `${button.dataset.wheel} touch state selected.`;
+        });
+      });
+    </script>
+  </body>
+</html>

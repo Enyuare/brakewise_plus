@@ -40,6 +40,7 @@
 #include "usb_otg.h"
 #include "usbh_core.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define UVC_CLASS_CODE            0x0EU
@@ -71,9 +72,9 @@
 
 #define MAX_ALTS                  16U
 #define MAX_FRAMES                24U
-#define TARGET_WIDTH              1280U  /* live video 1280x720 (was 640x480 before 2026-12-09) */
-#define TARGET_HEIGHT             720U
-#define LIVE_INTERVAL_100NS       666666U   /* preview: <= 15 fps (66.67 ms period or longer) */
+#define TARGET_WIDTH              640U   /* 2026-12-14: live back to 640x480 (720p live ~2 fps, ~0.5 s lag); stills stay 720p */
+#define TARGET_HEIGHT             480U
+#define LIVE_INTERVAL_100NS       666666U   /* preview: >= 15 fps period */
 #define STILL_INTERVAL_100NS      1000000U  /* still: <= 10 fps, less bandwidth */
 
 /* Frames thrown away after switching to the still mode while the camera's
@@ -144,6 +145,11 @@ static uint8_t g_frame_count;
 static uint8_t g_live;                    /* index into g_frames */
 static uint8_t g_still_order[MAX_FRAMES]; /* larger than preview, biggest first */
 static uint8_t g_still_count;
+/* Width each picture tries first. 1280 (fw 3.7.12, back from the 3.7.11
+   960x720 trial): pictures are 1280x720 and the app saves them uncropped.
+   STILLSIZE changes it until the next restart. */
+#define STILL_WIDTH_DEFAULT 1280U
+static uint16_t g_still_width_first = STILL_WIDTH_DEFAULT;
 static UvcAlt_t g_alts[MAX_ALTS];
 static uint8_t g_alt_count;
 static UvcAlt_t g_alt;
@@ -164,7 +170,6 @@ static UvcProcState_t g_proc_state;
 static volatile bool g_still_request;
 static volatile UvcStillState_t g_still_state = UVC_STILL_IDLE;
 static uint32_t g_still_seq;
-static uint8_t g_still_start;   /* position in g_still_order to try first */
 static uint8_t g_still_try;
 static uint32_t g_still_began;
 static uint32_t g_attempt_began;
@@ -288,7 +293,7 @@ static uint32_t Uvc_Area(const UvcFrame_t *f)
   return (uint32_t)f->width * f->height;
 }
 
-/* Preview: 1280x720 exactly, else the largest that fits in it, else the
+/* Preview: 640x480 exactly, else the largest that fits in it, else the
    smallest larger one. Still candidates: every frame larger than the
    preview, biggest first. */
 static void Uvc_ChooseFrames(void)
@@ -348,7 +353,6 @@ static void Uvc_ChooseFrames(void)
     g_still_order[j] = v;
   }
 
-  g_still_start = 0U;
 }
 
 static bool Uvc_ParseConfig(USBH_HandleTypeDef *phost)
@@ -674,13 +678,48 @@ static void Uvc_FinishStill(bool ok)
     g_still_seq = g_isr_still_seq;
     g_still_width = g_cur_width;
     g_still_height = g_cur_height;
-    g_still_start = g_still_try;
     g_still_state = UVC_STILL_DONE;
   }
   else
   {
     g_still_state = UVC_STILL_FAILED;
   }
+}
+
+/* Position in g_still_order of the size STILLSIZE asked for, else 0 (largest). */
+static uint8_t Uvc_StillFirstPos(void)
+{
+  for (uint8_t pos = 0U; pos < g_still_count; pos++)
+  {
+    if (g_frames[g_still_order[pos]].width == g_still_width_first)
+    {
+      return pos;
+    }
+  }
+  return 0U;
+}
+
+bool UvcHost_SetStillWidth(uint16_t width)
+{
+  if (width == 0U)
+  {
+    g_still_width_first = 0U;
+    return true;
+  }
+  for (uint8_t pos = 0U; pos < g_still_count; pos++)
+  {
+    if (g_frames[g_still_order[pos]].width == width)
+    {
+      g_still_width_first = width;
+      return true;
+    }
+  }
+  return false;
+}
+
+uint16_t UvcHost_StillWidth(void)
+{
+  return (g_still_count > 0U) ? g_frames[g_still_order[Uvc_StillFirstPos()]].width : 0U;
 }
 
 /* Next still candidate from position @p pos, or back to the preview. */
@@ -870,7 +909,10 @@ static USBH_StatusTypeDef Uvc_Process(USBH_HandleTypeDef *phost)
         FrameStore_PrepareStill();
         g_status = UVC_STATUS_STILL;
         g_still_began = HAL_GetTick();
-        Uvc_StillAttempt(g_still_start);
+        /* Every picture tries the largest size first (1280x720) and only
+           steps down for that picture if it fails; a failure is not
+           remembered for the next one (fw 3.7.9). */
+        Uvc_StillAttempt(Uvc_StillFirstPos());
       }
       break;
 
@@ -1276,6 +1318,151 @@ UvcStillState_t UvcHost_StillState(void)
 uint32_t UvcHost_StillSeq(void)
 {
   return g_still_seq;
+}
+
+/*---------------------------------------------------------------------------
+ * DEBUG camera: what the camera says it can adjust (fw 3.7.6)
+ *-------------------------------------------------------------------------*/
+static const char *const k_ct_names[19] = {
+  "scanning mode", "auto exposure mode", "auto exposure priority",
+  "exposure time (absolute)", "exposure time (relative)",
+  "focus (absolute)", "focus (relative)", "iris (absolute)", "iris (relative)",
+  "zoom (absolute)", "zoom (relative)", "pan/tilt (absolute)",
+  "pan/tilt (relative)", "roll (absolute)", "roll (relative)", NULL, NULL,
+  "auto focus", "privacy"
+};
+static const char *const k_pu_names[18] = {
+  "brightness", "contrast", "hue", "saturation", "sharpness", "gamma",
+  "white balance temperature", "white balance component",
+  "backlight compensation", "gain", "power line frequency", "auto hue",
+  "auto white balance temperature", "auto white balance component",
+  "digital multiplier", "digital multiplier limit", "analog video standard",
+  "analog lock status"
+};
+
+static uint32_t Uvc_Append(char *buf, uint32_t size, uint32_t n, const char *fmt,
+                           const char *a, unsigned v1, unsigned v2)
+{
+  if (n >= size)
+  {
+    return n;
+  }
+  int w = snprintf(&buf[n], size - n, fmt, a, v1, v2);
+  if (w < 0)
+  {
+    return n;
+  }
+  n += (uint32_t)w;
+  return (n < size) ? n : size;
+}
+
+static uint32_t Uvc_AppendControls(char *buf, uint32_t size, uint32_t n,
+                                   const uint8_t *bm, uint8_t bm_len,
+                                   const char *const *names, uint32_t count)
+{
+  bool any = false;
+
+  for (uint32_t bit = 0U; bit < (uint32_t)bm_len * 8U; bit++)
+  {
+    if ((bm[bit / 8U] & (1U << (bit % 8U))) == 0U)
+    {
+      continue;
+    }
+    if ((bit < count) && (names[bit] != NULL))
+    {
+      n = Uvc_Append(buf, size, n, "  - %s\n", names[bit], 0U, 0U);
+    }
+    else
+    {
+      n = Uvc_Append(buf, size, n, "%s  - bit %u\n", "", bit, 0U);
+    }
+    any = true;
+  }
+  if (!any)
+  {
+    n = Uvc_Append(buf, size, n, "%s  (none)\n", "", 0U, 0U);
+  }
+  return n;
+}
+
+uint32_t UvcHost_FormatCameraInfo(char *buf, uint32_t size)
+{
+  uint32_t n = 0U;
+
+  if ((buf == NULL) || (size == 0U))
+  {
+    return 0U;
+  }
+  buf[0] = '\0';
+  if ((g_status == UVC_STATUS_NO_DEVICE) || (g_status == UVC_STATUS_NOT_UVC))
+  {
+    return Uvc_Append(buf, size, 0U, "camera: %s\n", UvcHost_StatusText(g_status), 0U, 0U);
+  }
+
+  const uint8_t *cfg = g_usbh.device.CfgDesc_Raw;
+  uint16_t total = g_usbh.device.CfgDesc.wTotalLength;
+  uint8_t cur_class = 0U;
+  uint8_t cur_sub = 0U;
+
+  if (total > USBH_MAX_SIZE_CONFIGURATION)
+  {
+    total = USBH_MAX_SIZE_CONFIGURATION;
+  }
+  n = Uvc_Append(buf, size, n, "%scamera %04x:%04x", "", g_usbh.device.DevDesc.idVendor,
+                 g_usbh.device.DevDesc.idProduct);
+  n = Uvc_Append(buf, size, n, ", UVC %s%x.%02x\n", "", g_bcd_uvc >> 8, g_bcd_uvc & 0xFFU);
+
+  for (uint16_t pos = 0U; (pos + 2U) <= total;)
+  {
+    const uint8_t *d = &cfg[pos];
+    uint8_t len = d[0];
+    uint8_t type = d[1];
+
+    if ((len < 2U) || ((pos + len) > total))
+    {
+      break;
+    }
+    if ((type == DESC_TYPE_INTERFACE) && (len >= 9U))
+    {
+      cur_class = d[5];
+      cur_sub = d[6];
+    }
+    else if ((type == DESC_TYPE_CS_INTERFACE) && (cur_class == UVC_CLASS_CODE) && (len >= 3U))
+    {
+      uint8_t subtype = d[2];
+
+      if ((cur_sub == UVC_SC_VIDEOCONTROL) && (subtype == 0x02U) && (len >= 15U) &&
+          (Le16(&d[4]) == 0x0201U))
+      {
+        uint8_t cs = d[14];
+        if ((15U + cs) <= len)
+        {
+          n = Uvc_Append(buf, size, n, "%scamera terminal %u controls:\n", "", d[3], 0U);
+          n = Uvc_AppendControls(buf, size, n, &d[15], cs, k_ct_names, 19U);
+        }
+      }
+      else if ((cur_sub == UVC_SC_VIDEOCONTROL) && (subtype == 0x05U) && (len >= 8U))
+      {
+        uint8_t cs = d[7];
+        if ((8U + cs) <= len)
+        {
+          n = Uvc_Append(buf, size, n, "%sprocessing unit %u controls:\n", "", d[3], 0U);
+          n = Uvc_AppendControls(buf, size, n, &d[8], cs, k_pu_names, 18U);
+        }
+      }
+      else if ((cur_sub == UVC_SC_VIDEOCONTROL) && (subtype == 0x06U) && (len >= 22U))
+      {
+        n = Uvc_Append(buf, size, n, "%sextension unit %u (vendor-specific, %u controls)\n",
+                       "", d[3], d[20]);
+      }
+      else if ((cur_sub == UVC_SC_VIDEOSTREAMING) && (subtype == 0x07U) && (len >= 9U))
+      {
+        n = Uvc_Append(buf, size, n, "%smjpeg frame %ux%u\n", "", Le16(&d[5]), Le16(&d[7]));
+      }
+    }
+    pos = (uint16_t)(pos + len);
+  }
+  return n;
 }
 
 const char *UvcHost_StatusText(UvcStatus_t status)

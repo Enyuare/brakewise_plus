@@ -1,0 +1,18 @@
+# Files excluded from Cloud Run source uploads.
+.gcloudignore
+.git
+.gitignore
+
+# Local dependencies and generated output.
+node_modules/
+**/node_modules/
+.env
+.env.*
+*.log
+coverage/
+apps/web-dashboard/dist/
+
+# The web image only needs the mobile workspace manifest for Bun's workspace
+# resolution. Exclude the mobile sources and generated native projects.
+apps/mobile-inspection/*
+!apps/mobile-inspection/package.json

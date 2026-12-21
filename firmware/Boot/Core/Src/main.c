@@ -24,6 +24,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "usb_dfu.h"
 
 /* USER CODE END Includes */
 
@@ -103,6 +104,12 @@ int main(void)
   MX_XSPI1_Init();
   MX_EXTMEM_MANAGER_Init();
   /* USER CODE BEGIN 2 */
+  /* Tool button held at power-up: USB update mode (DFU) instead of the
+     application. Never returns; the board restarts when the update is done. */
+  if (UsbDfu_Requested())
+  {
+    UsbDfu_Run();
+  }
 
   /* USER CODE END 2 */
 

@@ -12,8 +12,8 @@
   *                   protocol (tread_midi.c / tread_sysex.c).
   *
   * Identity is kept from the Break Tread Tool so the existing app finds it:
-  * VID:PID 0xCAFE:0x4001, iProduct "Break Tread Tool", iManufacturer
-  * "Enyuare", serial "BTT-" + 96-bit UID. bcdDevice 0x0300 marks the
+  * VID:PID 0xCAFE:0x4001, iProduct "BrakeWise Plus Tool" (was "Break Tread Tool" before fw 3.6.2), iManufacturer
+  * (none since fw 3.6.3), serial "BTT-" + 96-bit UID. bcdDevice 0x0300 marks the
   * camera-capable BrakeWise Plus (0x0100 legacy, 0x0200 Break Tread Tool
   * with calibration storage).
   */
@@ -71,7 +71,7 @@ static tusb_desc_device_t const g_device_descriptor =
   .idVendor           = USB_VID,
   .idProduct          = USB_PID,
   .bcdDevice          = USB_BCD_DEVICE,
-  .iManufacturer      = STRID_MANUFACTURER,
+  .iManufacturer      = 0x00,  /* fw 3.6.3: no manufacturer string (user) */
   .iProduct           = STRID_PRODUCT,
   .iSerialNumber      = STRID_SERIAL,
   .bNumConfigurations = 1
@@ -126,13 +126,14 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 static char const *const g_string_descriptors[STRID_COUNT] =
 {
   (const char[]){ 0x09, 0x04 },  /* English (0x0409) */
-  "Enyuare",
-  /* Must not change: the Android app matches on this product string. */
-  "Break Tread Tool",
+  "",                            /* unused: iManufacturer = 0 */
+  /* The Android app matches on this product string (fw 3.6.2: renamed
+   * from "Break Tread Tool"; app accepts both). */
+  "BrakeWise Plus Tool",
   NULL,                          /* serial, built from the UID */
-  "Break Tread Tool Camera Network",
+  "BrakeWise Plus Tool Camera Network",
   NULL,                          /* MAC, built from tud_network_mac_address */
-  "Break Tread Tool"
+  "BrakeWise Plus Tool"
 };
 
 /* "BTT-" + 24 hex characters + NUL. */

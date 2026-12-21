@@ -425,13 +425,26 @@ static void xmit_start_if_possible(uint8_t rhport) {
 /**
  * check if a new datagram fits into the current NTB
  */
+// BrakeWise Plus (fw 3.7.4): an app-set cap on datagrams per NTB, on top of
+// what the host negotiated; 0 = no cap. Lets the app compare 1 datagram per
+// USB transfer with grouping, without reflashing.
+static uint16_t ncm_user_max_datagrams;
+
+void tud_network_ncm_limit_datagrams(uint16_t max_datagrams) {
+  ncm_user_max_datagrams = max_datagrams;
+}
+
 static bool xmit_requested_datagram_fits_into_current_ntb(uint16_t datagram_size) {
   TU_LOG_DRV("xmit_requested_datagram_fits_into_current_ntb(%d) - %p %p\n", datagram_size, ncm_interface.xmit_tinyusb_ntb, ncm_interface.xmit_glue_ntb);
 
   if (ncm_interface.xmit_glue_ntb == NULL) {
     return false;
   }
-  if (ncm_interface.xmit_glue_ntb_datagram_ndx >= ncm_interface.xmit_max_datagrams) {
+  uint16_t max_datagrams = ncm_interface.xmit_max_datagrams;
+  if (ncm_user_max_datagrams != 0 && ncm_user_max_datagrams < max_datagrams) {
+    max_datagrams = ncm_user_max_datagrams;
+  }
+  if (ncm_interface.xmit_glue_ntb_datagram_ndx >= max_datagrams) {
     return false;
   }
   if (ncm_interface.xmit_glue_ntb->nth.wBlockLength + datagram_size + (uint32_t)XMIT_ALIGN_OFFSET(datagram_size) > (uint32_t)ncm_interface.xmit_max_ntb_size) {

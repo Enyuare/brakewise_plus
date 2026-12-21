@@ -17,7 +17,7 @@ device:
 | Interface | Class | Purpose |
 |---|---|---|
 | 0–1 | CDC-NCM (USB network adapter) | Camera video over HTTP |
-| 2–3 | USB MIDI 1.0 | Break Tread Tool protocol (buttons, depth, LEDs, camera select) |
+| 2–3 | USB MIDI 1.0 | Break Tread Tool protocol (buttons, depth, IMU, LEDs, camera select) |
 
 The cameras plug into the tool, not the phone. The tool reads them as a USB
 host (UVC, MJPEG) through a 2:1 USB mux and serves the video over the
@@ -34,12 +34,11 @@ network interface.
 
 Classification: `<= 0x0100` legacy, `0x0200` Break Tread Tool with SysEx
 storage, **`>= 0x0300` BrakeWise Plus** — SysEx storage plus everything
-below. `IDENTIFY` reports firmware `3.6.0` and capability bits
+below. `IDENTIFY` reports firmware `3.3.0` and capability bits
 `0x0010` (camera bridge), `0x0020` (IMU answered), `0x0040`
 (full-resolution still on `GET /still`, §3.1 — before 3.3.0 BTN1 took it),
-`0x0080` (EXT_LED dims, CC20 1–100), `0x0100` (BTN1 records a depth
-measurement, §4.1), `0x0200` (dual-lens head) and `0x0400` (button menu,
-§4.2).
+`0x0080` (EXT_LED dims, CC20 1–100) and `0x0100` (BTN1 records a depth
+measurement, §4.1).
 
 ## 3. Video — USB network
 
@@ -47,16 +46,6 @@ The tool is **192.168.7.1** and runs a DHCP server (the phone/computer gets
 192.168.7.2–.4) and a DNS server (`brakewise.usb`). No driver is needed on
 Windows 10/11, macOS, Linux or iPadOS/iOS; Android support for USB network
 adapters (CDC-NCM) depends on the device — test the target tablet.
-
-**App key (3.6.0).** There is no browser viewer page: the HTTP interface
-serves the apps only. Every HTTP request must carry the header
-`X-BrakeWise-Key: bef241eb9bdc4382b2815fabdd5bd23a`. A request without the
-correct key gets `403 Forbidden`, and `GET /` and `GET /index.html` return
-`404`. The header name is matched case-insensitively; the value must match
-exactly. The key is compiled into the firmware (`net_app.c`, `HTTP_APP_KEY`)
-and ships inside the apps — it keeps the tool usable only from the apps and
-is not a security boundary. To bring the browser viewer back for debugging,
-build with `HTTP_VIEWER_PAGE 1` and `HTTP_REQUIRE_APP_KEY 0` in `net_app.c`.
 
 **Android.** From 3.4.11 the host-side MAC is not locally administered, so
 Linux names the link `eth0` (before: `usb0`). Android only manages `eth*`
@@ -68,12 +57,12 @@ the app must `requestNetwork` with `TRANSPORT_ETHERNET` and without
 
 | Request | Response |
 |---|---|
-| `GET /`, `GET /index.html` | **Not served** — no browser viewer page; both return `404` (3.6.0). |
+| `GET /` | Viewer page (live view, camera buttons, LED sliders, status) |
 | `GET /stream` | Live MJPEG, `multipart/x-mixed-replace; boundary=brakewiseframe` |
 | `GET /snapshot.jpg` | Latest frame |
 | `GET /still` | Take a full-resolution still (§3.1). `202` when started, `503` while one is already in progress. |
 | `GET /capture.jpg` | The image from the last `GET /still` (§3.1). Headers `X-Capture-Id`, `X-Frame-Seq`, `X-Capture-Kind` (`still` or `preview`), `X-Image-Width`, `X-Image-Height`. 404 when there is none; 503 while a capture is being taken. |
-| `GET /status.json` | Camera state/resolution/fps, depth, LEDs, last BTN1 measurement (`measurement_id`, `measurement_mm`, `measurement_valid`), last capture, still size (`still_width`/`still_height` of the last still, `still_max_width`/`still_max_height` the camera offers, `still_ms` time taken, `capture_busy`) |
+| `GET /status.json` | Camera state/resolution/fps, depth, IMU, LEDs, last BTN1 measurement (`measurement_id`, `measurement_mm`, `measurement_valid`), last capture, still size (`still_width`/`still_height` of the last still, `still_max_width`/`still_max_height` the camera offers, `still_ms` time taken, `capture_busy`) |
 | `GET /button?action=1..3` | Button menu answer (§4.2), same as CC23: `1` switch lens, `2` take a picture, `3` record the tread depth — `3` replies with JSON `{"ok":true,"measurement_id":…,"measurement_mm":…,"measurement_valid":…}` |
 | `GET /tread.events` | Server-sent events, 20/s: `{"mm":…,"counts":…,…,"button":N}`. `button` counts button presses since boot (3.5.0): when it goes up, show the button menu |
 | `GET /camera?front` / `?side` | Select camera (same as CC21) |

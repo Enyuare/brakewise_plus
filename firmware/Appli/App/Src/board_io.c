@@ -37,11 +37,30 @@
 #define LED_PWM_COUNTER_HZ   10000000U
 #define LED_PWM_PERIOD       500U
 
-/* Illumination LED wiring. All boards have the LED rework (originally a
-   per-board fix in 3.5.1, now applied to every board): logical LED 1 — what
-   the apps control via CC17 and /led?ch=1 — drives LED_PWM_2 (PB11), and
-   LED 2 drives LED_PWM (PB10). The two PWM pads are mapped to the opposite
-   timer channels in BoardIO_SetLedPercent below. */
+/* Illumination LED wiring. Boards with the LED rework (originally a
+   per-board fix in 3.5.1): logical LED 1 — what the apps control via CC17
+   and /led?ch=1 — drives LED_PWM_2 (PB11, TIM channel 4), and LED 2 drives
+   LED_PWM (PB10, channel 3). Boards listed below (by 96-bit chip UID, the
+   same digits as the USB serial "BTT-...") do not have the rework: their
+   light is on LED_PWM (PB10), so LED 1 drives channel 3 there (fw 3.7.13). */
+static const uint32_t k_no_led_rework_uids[][3] = {
+  { 0x002D0058U, 0x3233510BU, 0x33333539U },  /* BTT-002D00583233510B33333539 "roadkill" */
+};
+
+static bool BoardIO_HasLedRework(void)
+{
+  volatile uint32_t const *uid = (volatile uint32_t const *)UID_BASE;
+
+  for (size_t i = 0U; i < (sizeof(k_no_led_rework_uids) / sizeof(k_no_led_rework_uids[0])); i++)
+  {
+    if ((uid[0] == k_no_led_rework_uids[i][0]) && (uid[1] == k_no_led_rework_uids[i][1]) &&
+        (uid[2] == k_no_led_rework_uids[i][2]))
+    {
+      return false;
+    }
+  }
+  return true;
+}
 
 /* EXT_LED dimming. PM0 has no timer output, so TIM2 (already running the
    LED PWM at 20 kHz) raises two interrupts per period: update -> pin high,
@@ -269,11 +288,17 @@ void BoardIO_SetLedPercent(BoardLed_t led, uint8_t percent)
     return;
   }
 
-  /* All boards have the LED rework: LED 1 (LED_PWM) drives the LED_PWM_2 pad
-     on TIM channel 4, and LED 2 (LED_PWM_2) drives the LED_PWM pad on
-     channel 3. */
+  /* Reworked boards: LED 1 drives the LED_PWM_2 pad on TIM channel 4 and
+     LED 2 the LED_PWM pad on channel 3. Boards without the rework: LED 1 on
+     channel 3 (LED_PWM, PB10), LED 2 on channel 4. */
+  static int8_t s_rework = -1;
+  if (s_rework < 0)
+  {
+    s_rework = BoardIO_HasLedRework() ? 1 : 0;
+  }
   bool is_led2 = (led == BOARD_LED_PWM_2);
-  uint32_t channel = is_led2 ? TIM_CHANNEL_3 : TIM_CHANNEL_4;
+  bool on_ch3 = (s_rework != 0) ? is_led2 : !is_led2;
+  uint32_t channel = on_ch3 ? TIM_CHANNEL_3 : TIM_CHANNEL_4;
 
   g_led_percent[(led == BOARD_LED_PWM_2) ? 1 : 0] = percent;
   __HAL_TIM_SET_COMPARE(&htim2, channel, BoardIO_DutyCounts(percent));

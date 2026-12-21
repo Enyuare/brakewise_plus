@@ -272,6 +272,6 @@ class MidiToolConnection(context: Context) : ToolEventSource {
          * spelling is also accepted so a firmware fix cannot strand the app.
          * TODO(ICD-open-question #6/#7): switch to VID/PID once finalized.
          */
-        val KNOWN_PRODUCT_STRINGS = listOf("Break Tread Tool", "Brake Tread Tool")
+        val KNOWN_PRODUCT_STRINGS = listOf("BrakeWise Plus Tool", "Break Tread Tool", "Brake Tread Tool")
     }
 }

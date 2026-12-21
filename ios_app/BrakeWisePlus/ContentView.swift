@@ -6,12 +6,20 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Ati.groundGradient.ignoresSafeArea()
-            GeometryReader { geo in
-                if geo.size.width > geo.size.height {
-                    landscape
-                } else {
-                    portrait
+            ScrollView {
+                VStack(spacing: 14) {
+                    Header()
+                    CameraPanel()
+                    DepthPanel()
+                    IlluminationPanel()
+                    HStack(spacing: 14) {
+                        PicturesTile()
+                        CameraTile()
+                    }
+                    EventLogPanel()
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
             }
         }
         .preferredColorScheme(.dark)
@@ -23,52 +31,6 @@ struct ContentView: View {
         } message: {
             Text("What do you want to do?")
         }
-    }
-
-    /// Portrait: one column, everything scrolls.
-    private var portrait: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                Header()
-                CameraPanel()
-                panels
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 24)
-        }
-    }
-
-    /// Landscape: header and camera stay in view on the left, the rest
-    /// scrolls on the right.
-    private var landscape: some View {
-        HStack(alignment: .top, spacing: 14) {
-            VStack(spacing: 14) {
-                Header()
-                CameraPanel()
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity)
-            ScrollView {
-                VStack(spacing: 14) {
-                    panels
-                }
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .padding(.horizontal, 16)
-    }
-
-    @ViewBuilder private var panels: some View {
-        DepthPanel()
-        IlluminationPanel()
-        HStack(spacing: 14) {
-            PicturesTile()
-            CameraTile()
-        }
-        EventLogPanel()
     }
 }
 
@@ -175,10 +137,6 @@ private struct CameraPanel: View {
                 Image(uiImage: frame)
                     .resizable()
                     .scaledToFill()
-                    // Report the box's size, not the filled image's, so the
-                    // brackets below sit on the visible corners.
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-                    .clipped()
             } else {
                 Ati.well
                 VStack(spacing: 10) {
@@ -239,46 +197,34 @@ private struct DepthPanel: View {
                         sub: "Reported by the tool's encoder") {
                 if tool.depthMm != nil { Pill(text: "Live", color: Ati.ok, dot: true) }
             }
-            // The reading gets the full width on its own line so values like
-            // "13.31 mm" never wrap; captions and the unit switch sit below.
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(tool.depthMm.map { tool.unit.value($0) } ?? "--.--")
-                        .font(.system(size: 52, weight: .bold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(tool.depthMm == nil ? Ati.dim : .white)
-                        .contentTransition(.numericText())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    Text(tool.unit.suffix)
-                        .font(.title3)
-                        .foregroundStyle(Ati.dim)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                HStack(alignment: .bottom, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(tool.depthMm == nil ? "Waiting for a reading" : "Probe pushed in")
-                            .font(.caption)
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(tool.depthMm.map { tool.unit.value($0) } ?? "--.--")
+                            .font(.system(size: 52, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(tool.depthMm == nil ? Ati.dim : .white)
+                            .contentTransition(.numericText())
+                        Text(tool.unit.suffix)
+                            .font(.title3)
                             .foregroundStyle(Ati.dim)
-                            .lineLimit(1)
-                        if let recorded = tool.recordedDepthMm {
-                            Text(tool.recordedDepthValid
-                                 ? "Recorded: \(tool.unit.value(recorded)) \(tool.unit.suffix)"
-                                 : "Recorded: invalid")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(tool.recordedDepthValid ? Ati.ok : Ati.dim)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                        }
                     }
-                    Spacer(minLength: 0)
-                    Segmented(
-                        options: DepthUnit.allCases,
-                        selection: Binding(get: { tool.unit }, set: { tool.unit = $0 }),
-                        label: { $0.label }
-                    )
-                    .fixedSize()
+                    Text(tool.depthMm == nil ? "Waiting for a reading" : "Probe pushed in")
+                        .font(.caption)
+                        .foregroundStyle(Ati.dim)
+                    if let recorded = tool.recordedDepthMm {
+                        Text(tool.recordedDepthValid
+                             ? "Recorded: \(tool.unit.value(recorded)) \(tool.unit.suffix)"
+                             : "Recorded: invalid")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(tool.recordedDepthValid ? Ati.ok : Ati.dim)
+                    }
                 }
+                Spacer()
+                Segmented(
+                    options: DepthUnit.allCases,
+                    selection: Binding(get: { tool.unit }, set: { tool.unit = $0 }),
+                    label: { $0.label }
+                )
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)

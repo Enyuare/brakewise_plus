@@ -21,7 +21,7 @@ extern "C" {
 
 void App_Init(void);
 void App_Loop(void);
-uint32_t App_FormatLoopTime(char *buf, uint32_t size);  /* GET /looptime */
+uint32_t App_FormatLoopTime(char *buf, uint32_t size);  /* UDP "DEBUG looptime" */
 
 void App_SelectCamera(BoardCamera_t camera);
 void App_SetTelemetryRateHz(uint8_t hz);

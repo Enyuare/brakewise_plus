@@ -10,11 +10,10 @@
   * microframe (wMaxPacketSize <= 1024). Complete JPEG frames go to
   * frame_store.c.
   *
-  * Preview mode: the MJPEG frame closest to 1280x720 without exceeding it
-  * (else the smallest larger one), at the shortest interval of 66.67 ms or
-  * longer (<= 15 fps) the camera offers, else its longest interval. The
-  * phone link is 12 Mbit/s full-speed USB, so the delivered frame rate is
-  * lower and depends on the JPEG size.
+  * Preview mode: the MJPEG frame closest to 640x480 without exceeding it
+  * (the phone link is 12 Mbit/s full-speed USB, so more resolution only
+  * costs frame rate), at the slowest interval that is still >= 15 fps if
+  * the camera offers one.
   *
   * Still mode (GET /still): the preview stops, the camera is renegotiated to its
   * largest MJPEG frame, the first frames are skipped while exposure
@@ -92,6 +91,15 @@ uint32_t UvcHost_StillSeq(void);
 /* Called from usbh_conf.c in interrupt context. */
 bool UvcHost_OnUrbIsr(uint8_t channel, uint32_t urb_state);
 void UvcHost_OnDisconnectIsr(void);
+/** Text list of the camera's adjustable controls (UVC camera terminal and
+    processing unit) and MJPEG frame sizes, read from its descriptors, for
+    the UDP "DEBUG camera" command. Returns the length written. */
+uint32_t UvcHost_FormatCameraInfo(char *buf, uint32_t size);
+
+/** Test: picture size to try first, by width (0 = largest). False if the camera has no such picture size. Until the next restart. */
+bool UvcHost_SetStillWidth(uint16_t width);
+/** Width of the picture size tried first. */
+uint16_t UvcHost_StillWidth(void);
 /** Logs the next complete frame as "first frame" (camera_lens.c, after a
     lens switch that does not make the camera re-enumerate). */
 void UvcHost_MarkNextFrame(void);

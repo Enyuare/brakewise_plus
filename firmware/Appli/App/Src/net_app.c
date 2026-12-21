@@ -1,13 +1,13 @@
 /**
   ******************************************************************************
   * @file    net_app.c
-  * @brief   USB network + HTTP camera server (see net_app.h).
+  * @brief   USB network + UDP app link (see net_app.h).
   ******************************************************************************
   *
-  * lwIP raw API, NO_SYS. Every HTTP response is pushed from
-  * NetApp_Service() (main loop) and from the TCP sent/poll callbacks, as
-  * much as the connection's send buffer accepts each time, so a slow
-  * client never blocks the USB or camera paths.
+  * lwIP raw API, NO_SYS. fw 3.7.0 (2026-12-14): the HTTP server is gone;
+  * the apps talk to the board over UDP port 5005 (live video, pictures,
+  * tread feed, commands). Everything is sent from NetApp_Service() (main
+  * loop), a few datagrams per call, so the USB and camera paths keep running.
   */
 
 #include "net_app.h"
@@ -20,6 +20,7 @@
 #include "camera_lens.h"
 #include "frame_store.h"
 #include "jpeg_assets.h"
+#include "tread_sysex.h"
 #include "uvc_host.h"
 
 #include "tusb.h"
@@ -28,44 +29,30 @@
 
 #include "lwip/init.h"
 #include "lwip/timeouts.h"
-#include "lwip/tcp.h"
+#include "lwip/udp.h"
 #include "lwip/etharp.h"
 #include "netif/ethernet.h"
 
 #include <stdio.h>
-#include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define INIT_IP4(a, b, c, d) { PP_HTONL(LWIP_MAKEU32(a, b, c, d)) }
 
-#define HTTP_PORT            80U
-#define HTTP_MAX_CONN        8U      /* a page holds 2 (video + tread) plus a poll; leave room for a second tab */
-#define HTTP_REQ_MAX         768U    /* request line + all headers (app key check); app requests are ~250-400 B */
-
-/* Apps only (3.6.0): no browser viewer page, and every request must carry
-   the app key header. A browser cannot add the header when an address is
-   typed in, so the tool cannot be viewed from a browser. This keeps casual
-   viewers out; it is not a security boundary (the key ships inside the
-   apps). Set HTTP_VIEWER_PAGE to 1 and HTTP_REQUIRE_APP_KEY to 0 to bring
-   back the browser page for bench work. */
-#define HTTP_VIEWER_PAGE      0
-#define HTTP_REQUIRE_APP_KEY  1
-#define HTTP_APP_KEY_HEADER   "x-brakewise-key:"
-#define HTTP_APP_KEY          "bef241eb9bdc4382b2815fabdd5bd23a"
-#define HTTP_HDR_MAX         320U
-#define PLACEHOLDER_PERIOD   1000U   /* ms between placeholder frames */
-/* A /stream or /tread.events client whose queued data has not been
-   acknowledged for this long is gone or frozen (phones leave such
-   connections behind): drop it so it neither holds a slot nor counts as
-   an app listening for the button. */
-#define HTTP_STALL_MS        6000U
-#define STREAM_BOUNDARY      "brakewiseframe"
-#define TREAD_EVENT_PERIOD   50U     /* ms: /tread.events sends 20 readings/s */
+/* Apps only: HELLO must carry this key (same key as the 3.6.x HTTP header).
+   It keeps casual clients out; it is not a security boundary (the key
+   ships inside the apps). */
+#define NET_APP_KEY          "bef241eb9bdc4382b2815fabdd5bd23a"
+#define PLACEHOLDER_PERIOD   1000U   /* ms between "NO CAMERA" frames */
+#define TREAD_EVENT_PERIOD   50U     /* ms: TREAD events, 20 readings/s */
 
 static struct netif g_netif;
 static const ip4_addr_t g_ipaddr  = INIT_IP4(192, 168, 7, 1);
 static const ip4_addr_t g_netmask = INIT_IP4(255, 255, 255, 0);
 static const ip4_addr_t g_gateway = INIT_IP4(0, 0, 0, 0);
+
+/* lwIP heap (LWIP_RAM_HEAP_POINTER in lwipopts.h), in AHB SRAM. */
+unsigned char g_lwip_heap[LWIP_HEAP_BYTES] __attribute__((section(".sramahb_bss"), aligned(4)));
 
 static dhcp_entry_t g_dhcp_entries[] =
 {
@@ -83,65 +70,6 @@ static const dhcp_config_t g_dhcp_config =
   TU_ARRAY_SIZE(g_dhcp_entries),
   g_dhcp_entries
 };
-
-/*--------------------------------------------------------------------+
- * HTTP connection state
- *--------------------------------------------------------------------*/
-
-typedef enum
-{
-  HTTP_READING = 0,
-  HTTP_SENDING,         /* one response, close when done */
-  HTTP_STREAM_WAIT,     /* MJPEG: waiting for a newer frame */
-  HTTP_STREAM_SENDING,  /* MJPEG: sending one part */
-  HTTP_TREAD_WAIT,      /* /tread.events: waiting for the next reading */
-  HTTP_TREAD_SENDING,   /* /tread.events: sending one reading */
-  HTTP_CLOSING
-} HttpState_t;
-
-typedef struct
-{
-  const uint8_t *data;
-  uint32_t length;
-} Chunk_t;
-
-typedef struct
-{
-  bool used;
-  struct tcp_pcb *pcb;
-  HttpState_t state;
-  char req[HTTP_REQ_MAX];
-  uint16_t req_len;
-
-  bool streaming;
-  bool tread;              /* /tread.events */
-  uint32_t client_id;      /* ?id= of the viewer page that opened it, 0 = none */
-  uint32_t last_ack_tick;  /* last acknowledged data, or start of a send */
-  uint32_t last_seq;
-  uint32_t last_placeholder_tick;
-  uint32_t last_tread_tick;
-
-  /* Pending output: header + up to 3 body chunks + trailer. */
-  char hdr[HTTP_HDR_MAX];
-  Chunk_t chunks[5];
-  uint8_t chunk_count;
-  uint8_t chunk_index;
-  uint32_t chunk_offset;
-
-  FrameRef_t frame;
-  bool holds_frame;
-
-  bool sends_capture;     /* /capture.jpg: report delivery on a clean close */
-  uint32_t capture_seq;
-} HttpConn_t;
-
-static HttpConn_t g_conns[HTTP_MAX_CONN];
-
-/* lwIP heap (LWIP_RAM_HEAP_POINTER in lwipopts.h), in AHB SRAM. */
-unsigned char g_lwip_heap[LWIP_HEAP_BYTES] __attribute__((section(".sramahb_bss"), aligned(4)));
-static char g_body[1536];  /* status.json is ~900 bytes */
-static char g_camlog_body[4096];  /* GET /camlog: 64 events, plain text */
-static char g_tread_body[192];    /* GET /tread.json (polled with status.json) */
 
 /*--------------------------------------------------------------------+
  * lwIP <-> TinyUSB NCM
@@ -274,6 +202,7 @@ uint32_t sys_now(void)
   return HAL_GetTick();
 }
 
+
 /*--------------------------------------------------------------------+
  * JPEG helpers
  *--------------------------------------------------------------------*/
@@ -319,364 +248,14 @@ static uint32_t Jpeg_DhtInsertOffset(const uint8_t *d, uint32_t len)
   return 0U;
 }
 
-/*--------------------------------------------------------------------+
- * HTTP output
- *--------------------------------------------------------------------*/
-
-static void Http_ReleaseFrame(HttpConn_t *c)
-{
-  if (c->holds_frame)
-  {
-    FrameStore_Release(&c->frame);
-    c->holds_frame = false;
-  }
-}
-
-static void Http_Close(HttpConn_t *c)
-{
-  Http_ReleaseFrame(c);
-
-  if (c->pcb != NULL)
-  {
-    tcp_arg(c->pcb, NULL);
-    tcp_recv(c->pcb, NULL);
-    tcp_sent(c->pcb, NULL);
-    tcp_poll(c->pcb, NULL, 0);
-    tcp_err(c->pcb, NULL);
-
-    if (tcp_close(c->pcb) != ERR_OK)
-    {
-      tcp_abort(c->pcb);
-    }
-  }
-
-  memset(c, 0, sizeof(*c));
-}
-
-/* "key=<digits>" from @p query, or -1. */
-static int Http_QueryIntEarly(const char *query, const char *key)
-{
-  const char *p = strstr(query, key);
-
-  if (p == NULL)
-  {
-    return -1;
-  }
-
-  p += strlen(key);
-  int v = 0;
-  bool any = false;
-
-  while ((*p >= '0') && (*p <= '9') && (v < 100000000))
-  {
-    v = (v * 10) + (*p - '0');
-    p++;
-    any = true;
-  }
-
-  return any ? v : -1;
-}
-
-/* A viewer page reopening its video or event stream: close the copy it
-   opened before (same ?id=, same kind), which a phone may leave open. */
-static void Http_ClaimClient(HttpConn_t *c, const char *query, bool tread)
-{
-  int id = Http_QueryIntEarly(query, "id=");
-
-  if (id <= 0)
-  {
-    return;
-  }
-
-  c->client_id = (uint32_t)id;
-
-  for (uint8_t i = 0U; i < HTTP_MAX_CONN; i++)
-  {
-    HttpConn_t *o = &g_conns[i];
-
-    if ((o != c) && o->used && (o->client_id == c->client_id) &&
-        ((tread && o->tread) || (!tread && o->streaming)))
-    {
-      Http_Close(o);
-    }
-  }
-}
-
-static void Http_SetOutput(HttpConn_t *c, uint32_t hdr_len)
-{
-  /* Nothing in flight: the stall clock starts with this send. */
-  if ((c->pcb != NULL) && (c->pcb->unacked == NULL) && (c->pcb->unsent == NULL))
-  {
-    c->last_ack_tick = HAL_GetTick();
-  }
-
-  c->chunks[0].data = (const uint8_t *)c->hdr;
-  c->chunks[0].length = hdr_len;
-  c->chunk_count = 1U;
-  c->chunk_index = 0U;
-  c->chunk_offset = 0U;
-}
-
-static void Http_AddChunk(HttpConn_t *c, const void *data, uint32_t length)
-{
-  if ((length > 0U) && (c->chunk_count < TU_ARRAY_SIZE(c->chunks)))
-  {
-    c->chunks[c->chunk_count].data = (const uint8_t *)data;
-    c->chunks[c->chunk_count].length = length;
-    c->chunk_count++;
-  }
-}
-
-/* Pushes as much pending output as the send buffer takes. True when done. */
-static bool Http_Pump(HttpConn_t *c)
-{
-  bool wrote = false;
-
-  while (c->chunk_index < c->chunk_count)
-  {
-    const Chunk_t *ch = &c->chunks[c->chunk_index];
-    uint32_t remaining = ch->length - c->chunk_offset;
-    uint32_t space = tcp_sndbuf(c->pcb);
-
-    if (space == 0U)
-    {
-      break;
-    }
-
-    uint32_t n = (remaining < space) ? remaining : space;
-
-    if (n > 0xFFFFU)
-    {
-      n = 0xFFFFU;
-    }
-
-    if (tcp_write(c->pcb, &ch->data[c->chunk_offset], (u16_t)n,
-                  TCP_WRITE_FLAG_COPY) != ERR_OK)
-    {
-      break;  /* out of memory for now; retry on the next poll/sent */
-    }
-
-    wrote = true;
-    c->chunk_offset += n;
-
-    if (c->chunk_offset >= ch->length)
-    {
-      c->chunk_index++;
-      c->chunk_offset = 0U;
-    }
-  }
-
-  if (wrote)
-  {
-    tcp_output(c->pcb);
-  }
-
-  return c->chunk_index >= c->chunk_count;
-}
-
-static void Http_SendSimple(HttpConn_t *c, const char *status,
-                            const char *type, const char *body, uint32_t body_len)
-{
-  int n = snprintf(c->hdr, sizeof(c->hdr),
-                   "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
-                   "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
-                   "Connection: close\r\n\r\n",
-                   status, type, (unsigned long)body_len);
-
-  Http_SetOutput(c, (uint32_t)n);
-  Http_AddChunk(c, body, body_len);
-  c->state = HTTP_SENDING;
-}
-
-/* Queues one JPEG (with DHT inserted if needed). @p part selects the MJPEG
-   multipart framing instead of a standalone HTTP response. */
-static void Http_QueueJpeg(HttpConn_t *c, const uint8_t *jpeg, uint32_t len,
-                           bool part, const char *extra_headers)
-{
-  uint32_t sos = Jpeg_DhtInsertOffset(jpeg, len);
-  uint32_t total = len + ((sos != 0U) ? JPEG_STD_DHT_SIZE : 0U);
-  int n;
-
-  if (part)
-  {
-    n = snprintf(c->hdr, sizeof(c->hdr),
-                 "--" STREAM_BOUNDARY "\r\nContent-Type: image/jpeg\r\n"
-                 "Content-Length: %lu\r\n\r\n", (unsigned long)total);
-  }
-  else
-  {
-    n = snprintf(c->hdr, sizeof(c->hdr),
-                 "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n"
-                 "Content-Length: %lu\r\nCache-Control: no-store\r\n"
-                 "Access-Control-Allow-Origin: *\r\n%sConnection: close\r\n\r\n",
-                 (unsigned long)total, (extra_headers != NULL) ? extra_headers : "");
-  }
-
-  Http_SetOutput(c, (uint32_t)n);
-
-  if (sos != 0U)
-  {
-    Http_AddChunk(c, jpeg, sos);
-    Http_AddChunk(c, g_jpeg_std_dht, JPEG_STD_DHT_SIZE);
-    Http_AddChunk(c, &jpeg[sos], len - sos);
-  }
-  else
-  {
-    Http_AddChunk(c, jpeg, len);
-  }
-
-  if (part)
-  {
-    Http_AddChunk(c, "\r\n", 2U);
-  }
-}
 
 /*--------------------------------------------------------------------+
- * Routes
+ * Status and tread JSON (sent in STATUS, TREAD and MEASUREMENT)
  *--------------------------------------------------------------------*/
 
-#if HTTP_VIEWER_PAGE
-static const char g_index_html[] =
-  "<!doctype html><html><head><meta charset=utf-8>"
-  "<meta name=viewport content='width=device-width,initial-scale=1'>"
-  "<title>BrakeWise Plus</title><style>"
-  "body{margin:0;font-family:system-ui,sans-serif;background:#16181d;color:#e6e6e6}"
-  "main{max-width:720px;margin:auto;padding:12px}"
-  "img{width:100%;background:#000;border-radius:6px}"
-  "button{font-size:16px;padding:10px 14px;margin:4px;border-radius:6px;border:0}"
-  "pre{background:#22252c;padding:8px;border-radius:6px;overflow:auto}"
-  ".card{background:#22252c;border-radius:6px;padding:10px;margin:8px 0}"
-  "#tm{font-size:56px;font-weight:600;font-variant-numeric:tabular-nums}"
-  ".bar{background:#16181d;height:24px;border-radius:6px;overflow:hidden}"
-  "#tb{height:100%;width:0;background:#4caf50}"
-  ".chk{display:inline-block;padding:4px 10px;margin:6px 6px 0 0;border-radius:12px;background:#3a3d45}"
-  ".on{background:#2e7d32}"
-  /* Button menu prompt (3.5.0) */
-  "#bm{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);align-items:center;justify-content:center}"
-  "#bm div{background:#22252c;border-radius:10px;padding:18px;width:min(92%,360px);text-align:center}"
-  "#bm button{display:block;width:100%;margin:8px 0;font-size:18px;padding:14px;background:#2e7d32;color:#fff}"
-  "#bm .x{background:#3a3d45}"
-  "</style></head><body><main><h3>BrakeWise Plus</h3>"
-  "<img id=cam alt='camera' onerror='vr()' onclick='vn()' title='tap to restart video'>"
-  "<div><button onclick=\"cs('/camera?a')\">Lens A</button>"
-  "<button onclick=\"cs('/camera?b')\">Lens B</button>"
-  "<button onclick=\"cs('/camera?toggle')\">Switch lens</button>"
-  "<button onclick='tk()'>Take still</button>"
-  "<a href='/capture.jpg'><button>Last capture</button></a></div>"
-  "<div class=card id=pc style='display:none'><b>Last picture</b> <span id=pn></span>"
-  "<a id=pa download><img id=pv style='margin-top:6px'></a></div>"
-  "<div class=card><b>Lights</b><br>"
-  "LEDs <input type=range min=0 max=100 value=0 oninput=\"lv('1',this.value)\"> <span id=v1>0</span>%</div>"
-  "<div class=card><b>Tread probe test</b>"
-  "<div id=tm>--.-- mm</div>"
-  "<div class=bar><div id=tb></div></div>"
-  "<div id=ti style='margin-top:6px;opacity:.8'></div>"
-  "<span id=cr class=chk>rest (0.00)</span><span id=cf class=chk>flush (full length)</span>"
-  "<div><button onclick='rs()'>Reset min/max</button>"
-  "<button onclick='mk()'>Mark reading</button>"
-  "<button onclick='ml.length=0;sm()'>Clear marks</button></div>"
-  "<div id=tl style='font-variant-numeric:tabular-nums'></div></div>"
-  "<div class=card><b>Tool button</b><div id=ba>Press the tool's button: a prompt opens here.</div>"
-  "<div id=br style='font-variant-numeric:tabular-nums'></div></div>"
-  "<pre id=s></pre></main>"
-  "<div id=bm><div><b>Tool button</b><p>What do you want to do?</p>"
-  "<button onclick='ba(1)'>Switch camera</button>"
-  "<button onclick='ba(2)'>Take picture</button>"
-  "<button onclick='ba(3)'>Record tread depth</button>"
-  "<button class=x onclick='bx()'>Cancel</button></div></div><script>"
-  "const PID=1+Math.floor(Math.random()*99999999);"
-  "function go(u){fetch(u)}"
-  "let lt={};function lv(c,v){document.getElementById('v'+c).textContent=v;clearTimeout(lt[c]);"
-  "lt[c]=setTimeout(()=>go('/led?ch='+c+'&v='+v),60)}"
-  "let mn=1e9,mx=-1e9,cur=null,ml=[];"
-  "function $(i){return document.getElementById(i)}"
-  "function rs(){mn=1e9;mx=-1e9;$('cr').className=$('cf').className='chk'}"
-  "function mk(){if(cur!==null){ml.push(cur.mm.toFixed(2));sm()}}"
-  "function sm(){$('tl').textContent=ml.length?'Marks (mm): '+ml.join('  '):''}"
-  "function sh(d){cur=d;"
-  "mn=Math.min(mn,d.mm);mx=Math.max(mx,d.mm);"
-  "$('tm').textContent=d.mm.toFixed(2)+' mm';"
-  "$('tb').style.width=Math.max(0,Math.min(100,100*d.mm/d.full_mm))+'%';"
-  "$('ti').textContent='counts '+d.counts+' / '+d.full_counts+'  |  min '+mn.toFixed(2)+'  max '+mx.toFixed(2)+"
-  "'  range '+(mx-mn).toFixed(2)+' mm  |  pin '+d.full_mm.toFixed(2)+' mm, '+d.cpm.toFixed(2)+' counts/mm';"
-  "if(d.mm<=0.1)$('cr').className='chk on';if(d.mm>=d.full_mm-0.1)$('cf').className='chk on';"
-  "if(d.button!==undefined){if(bc!==null&&d.button>bc)bo(d.button);bc=d.button}}"
-  /* Button menu: the "button" count in /tread.events goes up per press. */
-  "let bc=null,rl=[];"
-  "function bt(){return new Date().toLocaleTimeString()}"
-  "function bo(n){$('bm').style.display='flex';$('ba').textContent=bt()+'  press #'+n+': choose an action'}"
-  "function bx(){$('bm').style.display='none';$('ba').textContent=bt()+'  prompt cancelled'}"
-  "async function ba(a){$('bm').style.display='none';"
-  "const nm=['','Switch camera','Take picture','Record tread depth'][a];"
-  "let p0=a==2?await ci():-1;"
-  "try{let r=await fetch('/button?action='+a);let t=r.ok?'OK':'FAILED ('+r.status+')';"
-  "if(a==3&&r.ok){let j=await r.json();"
-  "t=j.ok?(j.measurement_valid?j.measurement_mm.toFixed(2)+' mm':'INVALID ('+j.measurement_mm.toFixed(2)+' mm)'):'no measurement';"
-  "rl.unshift('#'+j.measurement_id+'  '+t);$('br').textContent='Recorded: '+rl.slice(0,8).join('   ')}"
-  "if(a==2&&r.ok){t+=' - saving to Downloads';wp(p0)}"
-  "if(a==1&&r.ok)vs(900);"
-  "$('ba').textContent=bt()+'  '+nm+': '+t}catch(e){$('ba').textContent=bt()+'  '+nm+': no answer'}}"
-  /* Pictures: wait for the still, then save it to the browser's Downloads
-     and show it (the tool keeps only the last one, in RAM). */
-  "async function ci(){try{let j=await (await fetch('/status.json')).json();return j.capture_id}catch(e){return -1}}"
-  "function sl(m){$('ba').textContent=bt()+'  '+m}"
-  "async function tk(){let p0=await ci();let r=await fetch('/still');"
-  "if(r.status==202){sl('Taking picture...');wp(p0)}else sl('Picture: busy, try again')}"
-  "async function wp(p0){let t0=Date.now();"
-  "while(Date.now()-t0<12000){await new Promise(z=>setTimeout(z,300));"
-  "let j;try{j=await (await fetch('/status.json')).json()}catch(e){continue}"
-  "if(j.capture_id!==p0&&!j.capture_busy)return dl(j.capture_id)}"
-  "sl('Picture: timed out')}"
-  "async function dl(id){for(let i=0;i<10;i++){let r=await fetch('/capture.jpg?'+id);"
-  "if(r.ok){let b=await r.blob(),u=URL.createObjectURL(b),d=new Date(),"
-  "p=x=>String(x).padStart(2,'0'),"
-  "n='brakewise_'+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'_'+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds())+'.jpg';"
-  "let a=$('pa');a.href=u;a.download=n;$('pv').src=u;$('pn').textContent=n+' ('+r.headers.get('X-Image-Width')+'x'+r.headers.get('X-Image-Height')+')';"
-  "$('pc').style.display='block';let k=document.createElement('a');k.href=u;k.download=n;document.body.appendChild(k);k.click();k.remove();"
-  "sl('Picture saved to Downloads: '+n);vs(1500);return}"
-  "await new Promise(z=>setTimeout(z,400))}sl('Picture: download failed')}"
-  /* Depth + button feed: reopen it when it goes quiet for 3 s (phones
-     can stall it without an error). */
-  "let es=null,lm=Date.now();"
-  "function ts(){if(es)es.close();lm=Date.now();es=new EventSource('/tread.events?id='+PID);"
-  "es.onmessage=e=>{lm=Date.now();sh(JSON.parse(e.data))};"
-  "es.onerror=()=>{$('tm').textContent='reconnecting';es.close();es=null;setTimeout(ts,1000)}}"
-  "setInterval(()=>{if(es&&Date.now()-lm>3000)ts()},1000);"
-  "ts();"
-  /* Video: an <img> MJPEG stream never retries on its own, so reopen it
-     after an error, and restart it if no frame arrived for 5 s. */
-  "let ct=null;function vr(){clearTimeout(ct);ct=setTimeout(vn,1000)}"
-  /* Phones (Safari) can freeze the MJPEG <img> after a download prompt or
-     a pause and never resume, while the tool keeps sending: reopen it
-     after pictures, lens switches, returning to the page, or a tap.
-     Seamless: the new stream loads in a hidden <img> while the old one
-     keeps showing its last frame (the ?id= claim closes the old
-     connection on the tool), and they swap when the first new frame has
-     arrived, or after 5 s. No black gap. */
-  "let vq=null;"
-  "function vn(){let o=$('cam');if(vq){vq.onload=vq.onerror=null;vq.src='';vq.remove()}"
-  "let n=new Image(),t0=Date.now(),k;vq=n;n.alt='camera';n.title=o.title;n.onclick=vn;n.style.display='none';"
-  "let sw=()=>{clearInterval(k);if(vq!==n)return;vq=null;n.onload=null;n.onerror=vr;"
-  "o.removeAttribute('id');n.id='cam';n.style.display='';o.remove();o.src=''};"
-  "n.onload=sw;n.onerror=()=>{sw();vr()};"
-  "k=setInterval(()=>{if(n.naturalWidth>0||Date.now()-t0>5000)sw()},100);"
-  "o.onerror=null;o.after(n);n.src='/stream?id='+PID+'&t='+Date.now()}"
-  "function vs(d){clearTimeout(ct);ct=setTimeout(vn,d)}"
-  "function cs(u){fetch(u).then(()=>vs(900))}"
-  "document.addEventListener('visibilitychange',()=>{if(!document.hidden){vs(300);ts()}});"
-  "vn();"
-  "addEventListener('pageshow',()=>vs(300));addEventListener('focus',()=>vs(300));"
-  "let lf=-1,lc=Date.now();"
-  "function cw(f){if(f!==lf){lf=f;lc=Date.now()}else if(Date.now()-lc>5000){lc=Date.now();vr()}}"
-  "async function st(){try{let r=await fetch('/status.json');"
-  "let j=await r.json();cw(j.frame_seq);"
-  "document.getElementById('s').textContent=JSON.stringify(j,null,1)}catch(e){}}"
-  "setInterval(st,1000);st();</script></body></html>";
-#endif /* HTTP_VIEWER_PAGE */
 
-/* GET /tread.json: the tread probe alone, small enough to poll at 5 Hz
-   next to the video stream. */
-static uint32_t Http_TreadJson(char *out, uint32_t size)
+/* TREAD event body: the tread probe (depth, button press count). */
+static uint32_t Net_TreadJson(char *out, uint32_t size)
 {
   float cpm = AS5311_Encoder_GetCountsPerMm();
   int32_t full_counts = AS5311_Encoder_GetFullLengthReferenceCounts();
@@ -699,8 +278,8 @@ static uint32_t Http_TreadJson(char *out, uint32_t size)
   return (n > 0) ? (uint32_t)n : 0U;
 }
 
-/* GET /button?action=3 reply: the measurement just recorded. */
-static uint32_t Http_MeasurementJson(char *out, uint32_t size)
+/* MEASUREMENT reply to BUTTON 3: the measurement just recorded. */
+static uint32_t Net_MeasurementJson(char *out, uint32_t size)
 {
   TreadSysEx_Measurement_t m;
 
@@ -720,7 +299,7 @@ static uint32_t Http_MeasurementJson(char *out, uint32_t size)
   return (n > 0) ? (uint32_t)n : 0U;
 }
 
-static uint32_t Http_StatusJson(char *out, uint32_t size)
+static uint32_t Net_StatusJson(char *out, uint32_t size)
 {
   TreadSysEx_Telemetry_t t;
   TreadSysEx_Measurement_t m;
@@ -775,536 +354,598 @@ static uint32_t Http_StatusJson(char *out, uint32_t size)
   return (n > 0) ? (uint32_t)n : 0U;
 }
 
-static int Http_QueryInt(const char *query, const char *key, int fallback)
-{
-  const char *p = strstr(query, key);
+/*--------------------------------------------------------------------+
+ * UDP app link (fw 3.7.0): replaces the HTTP server. One app at a time.
+ * See net_app.h for the protocol.
+ *--------------------------------------------------------------------*/
 
-  if (p == NULL)
-  {
-    return fallback;
-  }
-
-  p += strlen(key);
-  int v = 0;
-  bool any = false;
-
-  while ((*p >= '0') && (*p <= '9'))
-  {
-    v = (v * 10) + (*p - '0');
-    p++;
-    any = true;
-  }
-
-  return any ? v : fallback;
-}
-
-#if HTTP_REQUIRE_APP_KEY
-/* True if a header line "X-BrakeWise-Key: <HTTP_APP_KEY>" follows the
-   request line (header name case-insensitive, value exact). */
-static bool Http_HasAppKey(const char *req)
-{
-  static const char name[] = HTTP_APP_KEY_HEADER;
-  const uint32_t name_len = sizeof(name) - 1U;
-  const uint32_t key_len = sizeof(HTTP_APP_KEY) - 1U;
-  const char *line = strstr(req, "\r\n");
-
-  while (line != NULL)
-  {
-    line += 2;
-    if ((line[0] == '\r') || (line[0] == '\0'))
-    {
-      break;  /* end of headers */
-    }
-
-    uint32_t i = 0U;
-    while ((i < name_len) && (line[i] != '\0') &&
-           ((char)tolower((unsigned char)line[i]) == name[i]))
-    {
-      i++;
-    }
-
-    if (i == name_len)
-    {
-      const char *v = &line[name_len];
-      while ((*v == ' ') || (*v == '\t'))
-      {
-        v++;
-      }
-      return (strncmp(v, HTTP_APP_KEY, key_len) == 0) &&
-             ((v[key_len] == '\r') || (v[key_len] == ' ') || (v[key_len] == '\t'));
-    }
-
-    line = strstr(line, "\r\n");
-  }
-
-  return false;
-}
+#define UDP_LINK_PORT        5005U
+#define UDP_HDR_SIZE         24U
+#define UDP_CHUNK            1448U   /* 24 + 1448 + 8 UDP + 20 IP = 1500 */
+#define UDP_CHUNKS_PER_POLL  8U      /* keep the main loop (USB host, MIDI) running */
+#define UDP_IP_ETH_OVERHEAD  42U     /* 14 Ethernet + 20 IP + 8 UDP */
+#ifndef UDP_GROUP_DEFAULT_OFF
+#define UDP_GROUP_DEFAULT_OFF 1      /* one datagram per USB transfer (user choice 2026-12-14, fw 3.7.8) */
 #endif
+#define UDP_USB_ROOM_TRIES   500U    /* tud_task() calls before yielding (~0.5 ms) */
+#define UDP_CLIENT_TIMEOUT   3000U   /* ms without HELLO: the app is gone */
+#define UDP_KIND_LIVE        1U
+#define UDP_KIND_STILL       2U
+#define UDP_KIND_PLACEHOLDER 3U
+#define UDP_STILL_RESENDS    3U      /* resend an unacknowledged still this often */
+#define UDP_STILL_RESEND_MS  1000U
 
-static void Http_Route(HttpConn_t *c)
+/* A JPEG as sent: the stored frame with the standard DHT inserted at the
+   SOS marker when the camera left it out (as /stream did). */
+typedef struct
 {
-#if HTTP_REQUIRE_APP_KEY
-  if (!Http_HasAppKey(c->req))
+  const uint8_t *data;
+  uint32_t len;
+  uint32_t sos;       /* 0 = no DHT to insert */
+  uint32_t total;     /* bytes on the wire */
+  uint32_t seq;
+  uint16_t width;
+  uint16_t height;
+  uint16_t capture_id;
+  uint16_t chunk;
+  uint16_t chunks;
+  uint8_t kind;
+  bool holds_frame;   /* frame below must be released after sending */
+  FrameRef_t frame;
+} UdpTx_t;
+
+static struct udp_pcb *g_udp_pcb;
+static ip_addr_t g_client_addr;
+static u16_t g_client_port;
+static bool g_client_alive;
+static bool g_group_off;                /* GROUP off: one datagram per USB transfer */
+static bool g_client_events;            /* app takes the tool button (HELLO ... E) */
+static uint32_t g_client_last_hello;
+static uint32_t g_last_tread_tick;
+static uint32_t g_last_placeholder_tick;
+static uint32_t g_live_last_seq;
+static UdpTx_t g_live;
+static UdpTx_t g_still;
+static uint32_t g_still_pushed_seq;     /* capture last pushed */
+static uint32_t g_still_acked_seq;      /* capture the app said it got */
+static uint32_t g_still_sent_tick;
+static uint8_t g_still_resends;
+static bool g_still_resend_request;
+static char g_txt[1600];                /* text replies; STATUS json ~900 B */
+
+static void Udp_SendText(const char *s, uint32_t n)
+{
+  if (n == 0U)
   {
-    static const char denied[] = "BrakeWise app required\n";
-    Http_SendSimple(c, "403 Forbidden", "text/plain", denied, sizeof(denied) - 1U);
     return;
   }
-#endif
 
-  char *path = &c->req[4];  /* after "GET " */
-  char *end = strchr(path, ' ');
+  struct pbuf *q = pbuf_alloc(PBUF_TRANSPORT, (u16_t)n, PBUF_RAM);
 
-  if (end != NULL)
+  if (q != NULL)
   {
-    *end = '\0';
+    memcpy(q->payload, s, n);
+    (void)udp_sendto(g_udp_pcb, q, &g_client_addr, g_client_port);
+    pbuf_free(q);
   }
+}
 
-  char *query = strchr(path, '?');
+static void Udp_Reply(const char *s)
+{
+  Udp_SendText(s, (uint32_t)strlen(s));
+}
 
-  if (query != NULL)
+/* DEBUG camlog | DEBUG looptime (what /camlog and /looptime served before
+   3.7.0): plain text, sent as "DEBUG <name> <k>/<n>\n" + up to
+   UDP_DEBUG_PART bytes per datagram. */
+#define UDP_DEBUG_PART 1400U
+static char g_debug_body[4096] __attribute__((section(".dtcm_bss")));  /* DTCM freed by LWIP_TCP 0 */
+
+static void Udp_SendDebug(const char *name)
+{
+  uint32_t len;
+
+  if (strcmp(name, "camlog") == 0)
   {
-    *query++ = '\0';
+    len = (uint32_t)CamLog_Format(g_debug_body, sizeof(g_debug_body));
+  }
+  else if (strcmp(name, "camera") == 0)
+  {
+    len = UvcHost_FormatCameraInfo(g_debug_body, sizeof(g_debug_body));
   }
   else
   {
-    query = "";
+    len = App_FormatLoopTime(g_debug_body, sizeof(g_debug_body));
+  }
+  if (len > sizeof(g_debug_body))
+  {
+    len = sizeof(g_debug_body);
   }
 
-#if HTTP_VIEWER_PAGE
-  if ((strcmp(path, "/") == 0) || (strcmp(path, "/index.html") == 0))
-  {
-    Http_SendSimple(c, "200 OK", "text/html; charset=utf-8", g_index_html,
-                    sizeof(g_index_html) - 1U);
-  }
-  else
-#endif
-  if (strcmp(path, "/stream") == 0)
-  {
-    int n = snprintf(c->hdr, sizeof(c->hdr),
-                     "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; "
-                     "boundary=" STREAM_BOUNDARY "\r\nCache-Control: no-store\r\n"
-                     "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-    Http_SetOutput(c, (uint32_t)n);
-    Http_ClaimClient(c, query, false);
-    c->streaming = true;
-    c->last_seq = 0U;
-    c->state = HTTP_STREAM_SENDING;
-  }
-  else if (strcmp(path, "/snapshot.jpg") == 0)
-  {
-    if (FrameStore_AcquireLatest(&c->frame))
-    {
-      c->holds_frame = true;
-      Http_QueueJpeg(c, c->frame.data, c->frame.length, false, NULL);
-    }
-    else
-    {
-      Http_QueueJpeg(c, g_jpeg_no_camera, JPEG_NO_CAMERA_SIZE, false, NULL);
-    }
-    c->state = HTTP_SENDING;
-  }
-  else if (strcmp(path, "/capture.jpg") == 0)
-  {
-    if (App_CaptureBusy())
-    {
-      static const char msg[] = "capture in progress\n";
-      Http_SendSimple(c, "503 Service Unavailable", "text/plain", msg, sizeof(msg) - 1U);
-    }
-    else if (FrameStore_AcquireCapture(&c->frame))
-    {
-      static char extra[192];
-      snprintf(extra, sizeof(extra),
-               "X-Capture-Id: %u\r\nX-Frame-Seq: %lu\r\nX-Capture-Kind: %s\r\n"
-               "X-Image-Width: %u\r\nX-Image-Height: %u\r\n",
-               App_GetCaptureId(), (unsigned long)c->frame.seq,
-               (c->frame.index == FRAME_STORE_STILL) ? "still" : "preview",
-               c->frame.width, c->frame.height);
-      c->holds_frame = true;
-      c->sends_capture = true;
-      c->capture_seq = c->frame.seq;
-      Http_QueueJpeg(c, c->frame.data, c->frame.length, false, extra);
-      c->state = HTTP_SENDING;
-    }
-    else
-    {
-      static const char msg[] = "no capture yet\n";
-      Http_SendSimple(c, "404 Not Found", "text/plain", msg, sizeof(msg) - 1U);
-    }
-  }
-  else if (strcmp(path, "/still") == 0)
-  {
-    if (App_RequestStill())
-    {
-      static const char ok[] = "taking still\n";
-      Http_SendSimple(c, "202 Accepted", "text/plain", ok, sizeof(ok) - 1U);
-    }
-    else
-    {
-      static const char busy[] = "still in progress\n";
-      Http_SendSimple(c, "503 Service Unavailable", "text/plain", busy, sizeof(busy) - 1U);
-    }
-  }
-  else if (strcmp(path, "/button") == 0)
-  {
-    /* Button menu answer (3.5.0): action=1 switch lens, 2 take a picture,
-       3 record the tread depth (replies with the measurement). */
-    int action = Http_QueryInt(query, "action=", -1);
+  uint32_t parts = (len + UDP_DEBUG_PART - 1U) / UDP_DEBUG_PART;
 
-    if ((action < 1) || (action > 3))
+  if (parts == 0U)
+  {
+    parts = 1U;
+  }
+  for (uint32_t k = 0U; k < parts; k++)
+  {
+    uint32_t off = k * UDP_DEBUG_PART;
+    uint32_t n = ((len - off) < UDP_DEBUG_PART) ? (len - off) : UDP_DEBUG_PART;
+    int h = snprintf(g_txt, sizeof(g_txt), "DEBUG %s %lu/%lu\n", name,
+                     (unsigned long)(k + 1U), (unsigned long)parts);
+
+    memcpy(&g_txt[h], &g_debug_body[off], n);
+    Udp_SendText(g_txt, (uint32_t)h + n);
+  }
+}
+
+static void Udp_TxRelease(UdpTx_t *t)
+{
+  if (t->holds_frame)
+  {
+    FrameStore_Release(&t->frame);
+    t->holds_frame = false;
+  }
+  t->chunks = 0U;
+}
+
+static void Udp_TxSetup(UdpTx_t *t, const uint8_t *data, uint32_t len, uint8_t kind)
+{
+  t->data = data;
+  t->len = len;
+  t->sos = Jpeg_DhtInsertOffset(data, len);
+  t->total = len + ((t->sos != 0U) ? JPEG_STD_DHT_SIZE : 0U);
+  t->kind = kind;
+  t->chunk = 0U;
+  t->chunks = (uint16_t)((t->total + UDP_CHUNK - 1U) / UDP_CHUNK);
+}
+
+/* Copy bytes [off, off+n) of the JPEG as sent (DHT inserted) to dst. */
+static void Udp_TxCopy(const UdpTx_t *t, uint8_t *dst, uint32_t off, uint32_t n)
+{
+  while (n > 0U)
+  {
+    const uint8_t *src;
+    uint32_t avail;
+
+    if ((t->sos == 0U) || (off < t->sos))
     {
-      static const char bad[] = "action must be 1, 2 or 3\n";
-      Http_SendSimple(c, "400 Bad Request", "text/plain", bad, sizeof(bad) - 1U);
+      src = &t->data[off];
+      avail = ((t->sos == 0U) ? t->len : t->sos) - off;
     }
-    else if (!App_ButtonAction((uint8_t)action))
+    else if (off < (t->sos + JPEG_STD_DHT_SIZE))
     {
-      static const char busy[] = "busy\n";
-      Http_SendSimple(c, "503 Service Unavailable", "text/plain", busy, sizeof(busy) - 1U);
-    }
-    else if (action == 3)
-    {
-      uint32_t n = Http_MeasurementJson(g_body, sizeof(g_body));
-      Http_SendSimple(c, "200 OK", "application/json", g_body, n);
+      src = &g_jpeg_std_dht[off - t->sos];
+      avail = (t->sos + JPEG_STD_DHT_SIZE) - off;
     }
     else
     {
-      static const char ok[] = "ok\n";
-      Http_SendSimple(c, "200 OK", "text/plain", ok, sizeof(ok) - 1U);
+      uint32_t o = off - JPEG_STD_DHT_SIZE;
+      src = &t->data[o];
+      avail = t->len - o;
     }
+
+    uint32_t k = (n < avail) ? n : avail;
+    memcpy(dst, src, k);
+    dst += k;
+    off += k;
+    n -= k;
   }
-  else if (strcmp(path, "/status.json") == 0)
+}
+
+static void Put16(uint8_t *b, uint16_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); }
+static void Put32(uint8_t *b, uint32_t v) { Put16(b, (uint16_t)v); Put16(&b[2], (uint16_t)(v >> 16)); }
+
+/* Send up to max chunks of t. Returns true when the whole image is out. */
+/* Room on the USB link for one datagram: keeps the USB stack running for a
+   short, bounded time (fw 3.7.4) - long enough to keep the link full, short
+   enough that the main loop (camera, MIDI) never stalls. */
+static bool Udp_WaitForUsbRoom(uint16_t size)
+{
+  bool room = false;
+
+  /* Incoming packets wait (TinyUSB keeps them): one handled here could drop
+     the app or start a picture while a frame is half sent. */
+  g_in_link_output = true;
+  for (uint32_t tries = 0U; tries < UDP_USB_ROOM_TRIES; tries++)
   {
-    uint32_t n = Http_StatusJson(g_body, sizeof(g_body));
-    Http_SendSimple(c, "200 OK", "application/json", g_body, n);
+    if (tud_network_can_xmit(size))
+    {
+      room = true;
+      break;
+    }
+    tud_task();
   }
-  else if (strcmp(path, "/tread.events") == 0)
+  g_in_link_output = false;
+  return room;
+}
+
+static bool Udp_TxPump(UdpTx_t *t, uint32_t max)
+{
+  for (uint32_t k = 0U; (k < max) && (t->chunk < t->chunks); k++)
   {
-    /* Server-sent events: one connection, a reading every 50 ms. */
-    int n = snprintf(c->hdr, sizeof(c->hdr),
-                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                     "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
-                     "Connection: close\r\n\r\n");
-    Http_SetOutput(c, (uint32_t)n);
-    Http_ClaimClient(c, query, true);
-    c->tread = true;
-    c->last_tread_tick = HAL_GetTick() - TREAD_EVENT_PERIOD;
-    c->state = HTTP_TREAD_SENDING;
+    uint32_t off = (uint32_t)t->chunk * UDP_CHUNK;
+    uint32_t n = t->total - off;
+
+    if (n > UDP_CHUNK)
+    {
+      n = UDP_CHUNK;
+    }
+
+    /* fw 3.7.3: wait for room on the USB link here, not in LinkOutput. A slow
+       host (a tablet) used to make LinkOutput give up after its spin, and the
+       datagram - so the whole frame - was lost, while the main loop stalled. */
+    if (!Udp_WaitForUsbRoom((uint16_t)(UDP_HDR_SIZE + n + UDP_IP_ETH_OVERHEAD)))
+    {
+      return false;  /* USB still busy: same datagram next poll */
+    }
+
+    struct pbuf *q = pbuf_alloc(PBUF_TRANSPORT, (u16_t)(UDP_HDR_SIZE + n), PBUF_RAM);
+
+    if (q == NULL)
+    {
+      return false;  /* lwIP heap busy: next poll */
+    }
+
+    uint8_t *b = (uint8_t *)q->payload;
+    b[0] = 'B';
+    b[1] = 'W';
+    b[2] = t->kind;
+    b[3] = 0U;
+    Put32(&b[4], t->seq);
+    Put16(&b[8], t->chunk);
+    Put16(&b[10], t->chunks);
+    Put32(&b[12], t->total);
+    Put16(&b[16], t->width);
+    Put16(&b[18], t->height);
+    Put16(&b[20], t->capture_id);
+    Put16(&b[22], 0U);
+    Udp_TxCopy(t, &b[UDP_HDR_SIZE], off, n);
+    err_t sent = udp_sendto(g_udp_pcb, q, &g_client_addr, g_client_port);
+    pbuf_free(q);
+    if (sent != ERR_OK)
+    {
+      return false;  /* not sent: the same datagram again next poll */
+    }
+    t->chunk++;
   }
-  else if (strcmp(path, "/tread.json") == 0)
+
+  return t->chunk >= t->chunks;
+}
+
+/* Start sending the held capture (a still, or a preview frame when the
+   camera has no larger size). Returns false when there is none. */
+static bool Udp_StartStill(void)
+{
+  Udp_TxRelease(&g_still);
+
+  if (!FrameStore_AcquireCapture(&g_still.frame))
   {
-    uint32_t n = Http_TreadJson(g_tread_body, sizeof(g_tread_body));
-    Http_SendSimple(c, "200 OK", "application/json", g_tread_body, n);
+    return false;
   }
-  else if (strcmp(path, "/looptime") == 0)
+
+  g_still.holds_frame = true;
+  g_still.seq = g_still.frame.seq;
+  g_still.width = g_still.frame.width;
+  g_still.height = g_still.frame.height;
+  g_still.capture_id = App_GetCaptureId();
+  Udp_TxSetup(&g_still, g_still.frame.data, g_still.frame.length, UDP_KIND_STILL);
+  g_still_pushed_seq = g_still.seq;
+  g_still_sent_tick = HAL_GetTick();
+  return true;
+}
+
+static void Udp_DropClient(void)
+{
+  g_client_alive = false;
+  Udp_TxRelease(&g_live);
+  Udp_TxRelease(&g_still);
+}
+
+static void Udp_OnRecv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                       const ip_addr_t *addr, u16_t port)
+{
+  (void)arg;
+  (void)pcb;
+  char msg[96];
+  u16_t n = pbuf_copy_partial(p, msg, sizeof(msg) - 1U, 0);
+  pbuf_free(p);
+  msg[n] = '\0';
+
+  while ((n > 0U) && ((msg[n - 1U] == '\n') || (msg[n - 1U] == '\r')))
   {
-    uint32_t n = App_FormatLoopTime(g_camlog_body, sizeof(g_camlog_body));
-    Http_SendSimple(c, "200 OK", "text/plain", g_camlog_body, n);
+    msg[--n] = '\0';
   }
-  else if (strcmp(path, "/camlog") == 0)
+
+  if (strncmp(msg, "HELLO ", 6) == 0)
   {
-    size_t n = CamLog_Format(g_camlog_body, sizeof(g_camlog_body));
-    Http_SendSimple(c, "200 OK", "text/plain", g_camlog_body, (uint32_t)n);
+    /* "HELLO <key>" or "HELLO <key> E": E = the app takes the tool button
+       (press count in TREAD); without it the button switches the lens. */
+    char *flags = strchr(&msg[6], ' ');
+
+    if (flags != NULL)
+    {
+      *flags++ = '\0';
+    }
+    if (strcmp(&msg[6], NET_APP_KEY) != 0)
+    {
+      return;  /* not our app: no reply */
+    }
+    g_client_events = (flags != NULL) && (strchr(flags, 'E') != NULL);
+
+    bool same = g_client_alive && ip_addr_cmp(&g_client_addr, addr) && (g_client_port == port);
+
+    if (!same)
+    {
+      Udp_DropClient();
+      ip_addr_copy(g_client_addr, *addr);
+      g_client_port = port;
+      g_client_alive = true;
+      g_live_last_seq = 0U;
+      g_still_pushed_seq = App_GetCaptureSeq();   /* only new pictures are pushed */
+      g_still_acked_seq = g_still_pushed_seq;
+    }
+
+    g_client_last_hello = HAL_GetTick();
+    int k = snprintf(g_txt, sizeof(g_txt), "OK HELLO %u.%u.%u",
+                     TREAD_SYSEX_FW_VERSION_MAJOR, TREAD_SYSEX_FW_VERSION_MINOR,
+                     TREAD_SYSEX_FW_VERSION_PATCH);
+    Udp_SendText(g_txt, (uint32_t)k);
+    return;
   }
-  else if (strcmp(path, "/camera") == 0)
+
+  /* Everything else only from the registered app. */
+  if (!g_client_alive || !ip_addr_cmp(&g_client_addr, addr) || (g_client_port != port))
   {
-    /* Dual-lens head (3.4.0): ?a / ?front = lens A, ?b / ?side = lens B,
-       ?toggle = the other lens. */
-    if (strstr(query, "toggle") != NULL)
+    return;
+  }
+
+  if (strcmp(msg, "BYE") == 0)
+  {
+    Udp_DropClient();
+  }
+  else if (strcmp(msg, "STATUS") == 0)
+  {
+    memcpy(g_txt, "STATUS ", 7U);
+    uint32_t k = 7U + Net_StatusJson(&g_txt[7], sizeof(g_txt) - 7U);
+    Udp_SendText(g_txt, k);
+  }
+  else if (strcmp(msg, "STILL") == 0)
+  {
+    Udp_Reply(App_RequestStill() ? "OK STILL" : "BUSY STILL");
+  }
+  else if (strcmp(msg, "CAPTURE") == 0)
+  {
+    /* Send the held picture again (the app lost part of it). */
+    g_still_resend_request = true;
+    Udp_Reply("OK CAPTURE");
+  }
+  else if (strncmp(msg, "GOT ", 4) == 0)
+  {
+    unsigned long seq = strtoul(&msg[4], NULL, 10);
+    g_still_acked_seq = (uint32_t)seq;
+    FrameStore_NoteCaptureDelivered((uint32_t)seq);
+  }
+  else if (strncmp(msg, "CAMERA ", 7) == 0)
+  {
+    const char *a = &msg[7];
+
+    if (strcmp(a, "toggle") == 0)
     {
       (void)camera_switch_lens();
     }
-    else if ((strstr(query, "side") != NULL) || (strcmp(query, "b") == 0))
+    else if ((strcmp(a, "b") == 0) || (strcmp(a, "side") == 0))
     {
       App_SelectCamera(BOARD_CAMERA_SIDE);
     }
-    else if ((strstr(query, "front") != NULL) || (strcmp(query, "a") == 0))
+    else if ((strcmp(a, "a") == 0) || (strcmp(a, "front") == 0))
     {
       App_SelectCamera(BOARD_CAMERA_FRONT);
     }
-
-    static const char ok[] = "ok\n";
-    Http_SendSimple(c, "200 OK", "text/plain", ok, sizeof(ok) - 1U);
-  }
-  else if (strcmp(path, "/led") == 0)
-  {
-    int v = Http_QueryInt(query, "v=", -1);
-
-    if ((v >= 0) && (v <= 100))
+    else
     {
-      if (strstr(query, "ch=ext") != NULL)
-      {
-        BoardIO_SetExtLedPercent((uint8_t)v);
-      }
-      else if (strstr(query, "ch=2") != NULL)
-      {
-        BoardIO_SetLedPercent(BOARD_LED_PWM_2, (uint8_t)v);
-      }
-      else
-      {
-        BoardIO_SetLedPercent(BOARD_LED_PWM_1, (uint8_t)v);
-      }
+      Udp_Reply("ERR CAMERA");
+      return;
     }
+    Udp_Reply("OK CAMERA");
+  }
+  else if (strncmp(msg, "LED ", 4) == 0)
+  {
+    char ch[8] = "";
+    int v = -1;
 
-    static const char ok[] = "ok\n";
-    Http_SendSimple(c, "200 OK", "text/plain", ok, sizeof(ok) - 1U);
+    if ((sscanf(&msg[4], "%7s %d", ch, &v) != 2) || (v < 0) || (v > 100))
+    {
+      Udp_Reply("ERR LED");
+      return;
+    }
+    if (strcmp(ch, "ext") == 0)
+    {
+      BoardIO_SetExtLedPercent((uint8_t)v);
+    }
+    else if (strcmp(ch, "2") == 0)
+    {
+      BoardIO_SetLedPercent(BOARD_LED_PWM_2, (uint8_t)v);
+    }
+    else
+    {
+      BoardIO_SetLedPercent(BOARD_LED_PWM_1, (uint8_t)v);
+    }
+    Udp_Reply("OK LED");
+  }
+  else if (strncmp(msg, "BUTTON ", 7) == 0)
+  {
+    int action = atoi(&msg[7]);
+
+    if ((action < 1) || (action > 3))
+    {
+      Udp_Reply("ERR BUTTON");
+    }
+    else if (!App_ButtonAction((uint8_t)action))
+    {
+      Udp_Reply("BUSY BUTTON");
+    }
+    else if (action == 3)
+    {
+      memcpy(g_txt, "MEASUREMENT ", 12U);
+      uint32_t k = 12U + Net_MeasurementJson(&g_txt[12], sizeof(g_txt) - 12U);
+      Udp_SendText(g_txt, k);
+    }
+    else
+    {
+      Udp_Reply("OK BUTTON");
+    }
+  }
+  else if ((strcmp(msg, "GROUP on") == 0) || (strcmp(msg, "GROUP off") == 0))
+  {
+    /* Several datagrams per USB transfer (on, the default) or one (off).
+       Until the next restart. */
+    bool on = (msg[7] == 'n');
+
+    tud_network_ncm_limit_datagrams(on ? 0U : 1U);
+    g_group_off = !on;
+    Udp_Reply(on ? "OK GROUP on" : "OK GROUP off");
+  }
+  else if (strncmp(msg, "STILLSIZE", 9) == 0)
+  {
+    /* Test: "STILLSIZE <width>" picks the picture size to try first
+       (0 = largest); "STILLSIZE" alone reports it. Until the next restart. */
+    bool ok = true;
+
+    if (msg[9] == ' ')
+    {
+      ok = UvcHost_SetStillWidth((uint16_t)strtoul(&msg[10], NULL, 10));
+    }
+    if (ok)
+    {
+      int k = snprintf(g_txt, sizeof(g_txt), "OK STILLSIZE %u", (unsigned)UvcHost_StillWidth());
+      Udp_SendText(g_txt, (uint32_t)k);
+    }
+    else
+    {
+      Udp_Reply("ERR STILLSIZE");
+    }
+  }
+  else if (strcmp(msg, "GROUP") == 0)
+  {
+    Udp_Reply(g_group_off ? "OK GROUP off" : "OK GROUP on");
+  }
+  else if ((strcmp(msg, "DEBUG camlog") == 0) || (strcmp(msg, "DEBUG looptime") == 0) ||
+           (strcmp(msg, "DEBUG camera") == 0))
+  {
+    Udp_SendDebug(&msg[6]);
   }
   else
   {
-    static const char nf[] = "not found\n";
-    Http_SendSimple(c, "404 Not Found", "text/plain", nf, sizeof(nf) - 1U);
+    Udp_Reply("ERR UNKNOWN");
   }
 }
 
-/*--------------------------------------------------------------------+
- * Per-connection progress
- *--------------------------------------------------------------------*/
-
-static void Http_Progress(HttpConn_t *c)
+static void Udp_Init(void)
 {
-  if (!c->used || (c->pcb == NULL))
+  g_udp_pcb = udp_new();
+
+  if ((g_udp_pcb != NULL) && (udp_bind(g_udp_pcb, IP_ADDR_ANY, UDP_LINK_PORT) == ERR_OK))
+  {
+    udp_recv(g_udp_pcb, Udp_OnRecv, NULL);
+  }
+}
+
+static void Udp_Service(void)
+{
+  if (!g_client_alive)
   {
     return;
   }
 
-  switch (c->state)
+  uint32_t now = HAL_GetTick();
+
+  if ((now - g_client_last_hello) >= UDP_CLIENT_TIMEOUT)
   {
-    case HTTP_SENDING:
-      if (Http_Pump(c))
-      {
-        Http_ReleaseFrame(c);
-        c->state = HTTP_CLOSING;
-      }
-      break;
+    Udp_DropClient();
+    return;
+  }
 
-    case HTTP_STREAM_SENDING:
-      if (Http_Pump(c))
-      {
-        Http_ReleaseFrame(c);
-        c->state = HTTP_STREAM_WAIT;
-      }
-      break;
+  /* Tread feed, 20 Hz (depth + button press count, as /tread.events). */
+  if ((now - g_last_tread_tick) >= TREAD_EVENT_PERIOD)
+  {
+    g_last_tread_tick = now;
+    memcpy(g_txt, "TREAD ", 6U);
+    uint32_t k = 6U + Net_TreadJson(&g_txt[6], sizeof(g_txt) - 6U);
+    Udp_SendText(g_txt, k);
+  }
 
-    case HTTP_STREAM_WAIT:
+  /* A picture goes before live frames. */
+  if (g_still.chunks == 0U)
+  {
+    uint32_t cap = App_GetCaptureSeq();
+
+    if (g_still_resend_request ||
+        ((cap != 0U) && (cap != g_still_pushed_seq) && !App_CaptureBusy()))
     {
-      uint32_t now = HAL_GetTick();
-      uint32_t seq = FrameStore_LatestSeq();
-
-      if (UvcHost_IsStreaming() && (seq != 0U) && (seq != c->last_seq))
-      {
-        if (FrameStore_AcquireLatest(&c->frame))
-        {
-          c->holds_frame = true;
-          c->last_seq = c->frame.seq;
-          Http_QueueJpeg(c, c->frame.data, c->frame.length, true, NULL);
-          c->state = HTTP_STREAM_SENDING;
-        }
-      }
-      else if (!UvcHost_IsStreaming() &&
-               ((now - c->last_placeholder_tick) >= PLACEHOLDER_PERIOD))
-      {
-        c->last_placeholder_tick = now;
-        c->last_seq = 0U;
-        Http_QueueJpeg(c, g_jpeg_no_camera, JPEG_NO_CAMERA_SIZE, true, NULL);
-        c->state = HTTP_STREAM_SENDING;
-      }
-      break;
+      g_still_resend_request = false;
+      g_still_resends = 0U;
+      (void)Udp_StartStill();
     }
-
-    case HTTP_TREAD_SENDING:
-      if (Http_Pump(c))
-      {
-        c->state = HTTP_TREAD_WAIT;
-      }
-      break;
-
-    case HTTP_TREAD_WAIT:
+    else if ((g_still_pushed_seq != 0U) && (g_still_acked_seq != g_still_pushed_seq) &&
+             (g_still_resends < UDP_STILL_RESENDS) &&
+             ((now - g_still_sent_tick) >= UDP_STILL_RESEND_MS))
     {
-      uint32_t now = HAL_GetTick();
-
-      if ((now - c->last_tread_tick) >= TREAD_EVENT_PERIOD)
-      {
-        c->last_tread_tick = now;
-        memcpy(c->hdr, "data: ", 6U);
-        uint32_t n = 6U + Http_TreadJson(&c->hdr[6], sizeof(c->hdr) - 8U);
-        c->hdr[n++] = '\n';
-        c->hdr[n++] = '\n';
-        Http_SetOutput(c, n);
-        c->state = HTTP_TREAD_SENDING;
-      }
-      break;
+      g_still_resends++;
+      (void)Udp_StartStill();   /* no GOT yet: send it again */
     }
+  }
 
-    case HTTP_CLOSING:
-      /* Close once everything queued has been acknowledged. */
-      if (c->pcb->unacked == NULL && c->pcb->unsent == NULL)
+  if (g_still.chunks != 0U)
+  {
+    if (Udp_TxPump(&g_still, UDP_CHUNKS_PER_POLL))
+    {
+      Udp_TxRelease(&g_still);
+      g_still_sent_tick = now;
+    }
+    return;
+  }
+
+  /* Live video: the newest frame, never a stale one. */
+  if (g_live.chunks == 0U)
+  {
+    uint32_t seq = FrameStore_LatestSeq();
+
+    if (UvcHost_IsStreaming() && (seq != 0U) && (seq != g_live_last_seq))
+    {
+      if (FrameStore_AcquireLatest(&g_live.frame))
       {
-        if (c->sends_capture)
-        {
-          FrameStore_NoteCaptureDelivered(c->capture_seq);
-        }
-        Http_Close(c);
+        g_live.holds_frame = true;
+        g_live.seq = g_live.frame.seq;
+        g_live.width = g_live.frame.width;
+        g_live.height = g_live.frame.height;
+        g_live.capture_id = 0U;
+        g_live_last_seq = g_live.seq;
+        Udp_TxSetup(&g_live, g_live.frame.data, g_live.frame.length, UDP_KIND_LIVE);
       }
-      break;
+    }
+    else if (!UvcHost_IsStreaming() && ((now - g_last_placeholder_tick) >= PLACEHOLDER_PERIOD))
+    {
+      g_last_placeholder_tick = now;
+      g_live_last_seq = 0U;
+      g_live.holds_frame = false;
+      g_live.seq = 0U;
+      g_live.width = 0U;
+      g_live.height = 0U;
+      g_live.capture_id = 0U;
+      Udp_TxSetup(&g_live, g_jpeg_no_camera, JPEG_NO_CAMERA_SIZE, UDP_KIND_PLACEHOLDER);
+    }
+  }
 
-    case HTTP_READING:
-    default:
-      break;
+  if ((g_live.chunks != 0U) && Udp_TxPump(&g_live, UDP_CHUNKS_PER_POLL))
+  {
+    Udp_TxRelease(&g_live);
   }
 }
 
 /*--------------------------------------------------------------------+
- * lwIP callbacks
- *--------------------------------------------------------------------*/
-
-static err_t Http_OnRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
-{
-  HttpConn_t *c = (HttpConn_t *)arg;
-  (void)err;
-
-  if (c == NULL)
-  {
-    if (p != NULL)
-    {
-      pbuf_free(p);
-    }
-    return ERR_OK;
-  }
-
-  if (p == NULL)
-  {
-    /* Client closed. */
-    Http_Close(c);
-    return ERR_OK;
-  }
-
-  tcp_recved(pcb, p->tot_len);
-
-  if (c->state == HTTP_READING)
-  {
-    uint16_t room = (uint16_t)(sizeof(c->req) - 1U - c->req_len);
-    uint16_t n = pbuf_copy_partial(p, &c->req[c->req_len],
-                                   (p->tot_len < room) ? p->tot_len : room, 0);
-    c->req_len = (uint16_t)(c->req_len + n);
-    c->req[c->req_len] = '\0';
-
-    /* Wait for the whole header block: the app key is a header. */
-    if ((strstr(c->req, "\r\n\r\n") != NULL) || (c->req_len >= (sizeof(c->req) - 1U)))
-    {
-      if (strncmp(c->req, "GET ", 4) == 0)
-      {
-        Http_Route(c);
-      }
-      else
-      {
-        static const char bad[] = "only GET\n";
-        Http_SendSimple(c, "405 Method Not Allowed", "text/plain", bad, sizeof(bad) - 1U);
-      }
-
-      Http_Progress(c);
-    }
-  }
-
-  pbuf_free(p);
-  return ERR_OK;
-}
-
-static err_t Http_OnSent(void *arg, struct tcp_pcb *pcb, u16_t len)
-{
-  HttpConn_t *c = (HttpConn_t *)arg;
-  (void)pcb;
-  (void)len;
-
-  if (c != NULL)
-  {
-    c->last_ack_tick = HAL_GetTick();
-  }
-
-  Http_Progress(c);
-  return ERR_OK;
-}
-
-static err_t Http_OnPoll(void *arg, struct tcp_pcb *pcb)
-{
-  HttpConn_t *c = (HttpConn_t *)arg;
-
-  if ((c != NULL) && c->used && (c->streaming || c->tread) &&
-      ((pcb->unacked != NULL) || (pcb->unsent != NULL) || (c->chunk_index < c->chunk_count)) &&
-      ((HAL_GetTick() - c->last_ack_tick) >= HTTP_STALL_MS))
-  {
-    /* Frozen client: abort (tcp_close would wait for it forever). */
-    Http_ReleaseFrame(c);
-    tcp_arg(pcb, NULL);
-    tcp_recv(pcb, NULL);
-    tcp_sent(pcb, NULL);
-    tcp_poll(pcb, NULL, 0);
-    tcp_err(pcb, NULL);
-    memset(c, 0, sizeof(*c));
-    tcp_abort(pcb);
-    return ERR_ABRT;
-  }
-
-  Http_Progress(c);
-  return ERR_OK;
-}
-
-static void Http_OnErr(void *arg, err_t err)
-{
-  HttpConn_t *c = (HttpConn_t *)arg;
-  (void)err;
-
-  if (c != NULL)
-  {
-    /* The pcb is already gone. */
-    c->pcb = NULL;
-    Http_ReleaseFrame(c);
-    memset(c, 0, sizeof(*c));
-  }
-}
-
-static err_t Http_OnAccept(void *arg, struct tcp_pcb *pcb, err_t err)
-{
-  (void)arg;
-
-  if ((err != ERR_OK) || (pcb == NULL))
-  {
-    return ERR_VAL;
-  }
-
-  HttpConn_t *c = NULL;
-
-  for (uint8_t i = 0U; i < HTTP_MAX_CONN; i++)
-  {
-    if (!g_conns[i].used)
-    {
-      c = &g_conns[i];
-      break;
-    }
-  }
-
-  if (c == NULL)
-  {
-    tcp_abort(pcb);
-    return ERR_ABRT;
-  }
-
-  memset(c, 0, sizeof(*c));
-  c->used = true;
-  c->pcb = pcb;
-  c->state = HTTP_READING;
-  c->last_ack_tick = HAL_GetTick();
-
-  tcp_setprio(pcb, TCP_PRIO_MIN);
-  tcp_nagle_disable(pcb);
-  tcp_arg(pcb, c);
-  tcp_recv(pcb, Http_OnRecv);
-  tcp_sent(pcb, Http_OnSent);
-  tcp_poll(pcb, Http_OnPoll, 2);
-  tcp_err(pcb, Http_OnErr);
-  return ERR_OK;
-}
-
-/*--------------------------------------------------------------------+
- * Public interface
+ * Public API
  *--------------------------------------------------------------------*/
 
 void NetApp_Init(void)
@@ -1325,16 +966,11 @@ void NetApp_Init(void)
   (void)dhserv_init(&g_dhcp_config);
   (void)dnserv_init(IP_ADDR_ANY, 53, NetApp_DnsQuery);
 
-  struct tcp_pcb *listen = tcp_new();
-
-  if (listen != NULL)
-  {
-    if (tcp_bind(listen, IP_ADDR_ANY, HTTP_PORT) == ERR_OK)
-    {
-      listen = tcp_listen(listen);
-      tcp_accept(listen, Http_OnAccept);
-    }
-  }
+  Udp_Init();
+#if UDP_GROUP_DEFAULT_OFF
+  tud_network_ncm_limit_datagrams(1U);   /* one datagram per USB transfer; GROUP on re-enables grouping */
+  g_group_off = true;
+#endif
 }
 
 void NetApp_Service(void)
@@ -1342,18 +978,14 @@ void NetApp_Service(void)
   /* A datagram refused by tud_network_recv_cb() (no pbuf, or lwIP busy
      sending) stays in TinyUSB's NTB and the OUT endpoint is not re-armed
      until it is taken: nothing else retries it, so without this the link
-     stops receiving for good (no ping, no HTTP) while MIDI carries on. */
+     stops receiving for good (no ping, no app) while MIDI carries on. */
   if (tud_ready())
   {
     tud_network_recv_renew();
   }
 
   sys_check_timeouts();
-
-  for (uint8_t i = 0U; i < HTTP_MAX_CONN; i++)
-  {
-    Http_Progress(&g_conns[i]);
-  }
+  Udp_Service();
 }
 
 bool NetApp_IsLinkUp(void)
@@ -1361,21 +993,8 @@ bool NetApp_IsLinkUp(void)
   return tud_mounted() && netif_is_link_up(&g_netif);
 }
 
+/* An app connected over UDP asked for the tool button (HELLO <key> E). */
 bool NetApp_HasEventListener(void)
 {
-  if (!NetApp_IsLinkUp())
-  {
-    return false;
-  }
-
-  for (uint8_t i = 0U; i < HTTP_MAX_CONN; i++)
-  {
-    if (g_conns[i].used &&
-        ((g_conns[i].state == HTTP_TREAD_WAIT) || (g_conns[i].state == HTTP_TREAD_SENDING)))
-    {
-      return true;
-    }
-  }
-
-  return false;
+  return NetApp_IsLinkUp() && g_client_alive && g_client_events;
 }

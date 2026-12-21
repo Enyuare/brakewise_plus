@@ -23,7 +23,7 @@ enum Board {
     static let appKeyHeader = "X-BrakeWise-Key"
     static let appKey = "bef241eb9bdc4382b2815fabdd5bd23a"
 
-    /// URLSession configuration that carries the app key on every request.
+    /// Session configuration for talking to the tool.
     static func sessionConfig() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpAdditionalHeaders = [appKeyHeader: appKey]
@@ -179,55 +179,13 @@ final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         cfg.timeoutIntervalForResource = 7 * 24 * 3600
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: delegateQueue)
         session = s
-        delegateQueue.addOperation {
-            self.buffer.removeAll(keepingCapacity: true)
-            self.partMode = false
-            self.partLength = -1
-        }
+        delegateQueue.addOperation { self.buffer.removeAll(keepingCapacity: true) }
         s.dataTask(with: Board.url("/stream")).resume()
-    }
-
-    /// URLSession understands multipart/x-mixed-replace itself: it strips the
-    /// part headers and calls this once per part (mime image/jpeg, length from
-    /// the part's Content-Length), then delivers only the JPEG bytes. In that
-    /// mode each part is one frame; otherwise fall back to parsing the raw
-    /// multipart body in `parseFrames()`.
-    private var partMode = false
-    private var partLength: Int64 = -1
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if response.mimeType?.hasPrefix("image/") == true {
-            if partMode { emitPart() } // previous part ended without reaching its length
-            partMode = true
-            partLength = response.expectedContentLength
-            buffer.removeAll(keepingCapacity: true)
-        }
-        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         buffer.append(data)
-        if partMode {
-            if partLength > 0, buffer.count >= partLength { emitPart() }
-        } else {
-            parseFrames()
-        }
-    }
-
-    /// Hands over the JPEG collected for the current part, if any.
-    private func emitPart() {
-        let jpeg = buffer
-        buffer.removeAll(keepingCapacity: true)
-        partLength = -1
-        deliver(jpeg)
-    }
-
-    private func deliver(_ jpeg: Data) {
-        guard !jpeg.isEmpty, let image = UIImage(data: jpeg) else { return }
-        // Decode here, off the main thread, so scrolling stays smooth.
-        let ready = image.preparingForDisplay() ?? image
-        DispatchQueue.main.async { self.onFrame?(ready, jpeg) }
+        parseFrames()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -267,7 +225,11 @@ final class MJPEGStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let bodyEnd = buffer.index(bodyStart, offsetBy: length)
             let jpeg = Data(buffer[bodyStart..<bodyEnd])
             buffer.removeSubrange(buffer.startIndex..<bodyEnd)
-            deliver(jpeg)
+
+            guard let image = UIImage(data: jpeg) else { continue }
+            // Decode here, off the main thread, so scrolling stays smooth.
+            let ready = image.preparingForDisplay() ?? image
+            DispatchQueue.main.async { self.onFrame?(ready, jpeg) }
         }
     }
 }

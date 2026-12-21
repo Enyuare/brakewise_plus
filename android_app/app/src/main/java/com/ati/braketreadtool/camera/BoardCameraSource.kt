@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,33 +24,36 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
-import java.net.HttpURLConnection
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
-import java.net.URL
+import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Camera on the BrakeWise Plus board ("camera bridge", `bcdDevice >= 0x0300`).
  *
  * The camera plugs into the tool, not the tablet. The tool reads it as a USB
- * host and serves it over the USB network function (CDC-NCM) it exposes next
- * to the MIDI ports: the tool is `192.168.7.1`, hands the tablet an address by
- * DHCP, and serves
- *  - `GET /stream`       live MJPEG (`multipart/x-mixed-replace`, Content-Length per part)
- *  - `GET /still`        start a full-resolution still (202 / 503 busy)
- *  - `GET /capture.jpg`  the still once taken (503 while busy, `X-Capture-Id`)
- *  - `GET /status.json`  camera status, resolution, lens
- *  - `GET /camera?front|side`
- * (firmware APP_INTERFACE_BRAKEWISE_PLUS.md §3).
+ * host and sends it over the USB network function (CDC-NCM) it exposes next
+ * to the MIDI ports: the tool is `192.168.7.1` and hands the tablet an address
+ * by DHCP. Firmware 3.7.0+ has no HTTP server; the app talks to UDP port 5005
+ * (protocol in the firmware's net_app.h):
+ *  - `HELLO <key>` every second: the board then sends live JPEG frames
+ *    (~20 fps) and `TREAD` readings to this app
+ *  - `STILL`: the board pushes the full-resolution picture when taken; `GOT`
+ *    acknowledges it, `CAPTURE` asks for it again
+ *  - `STATUS` -> `STATUS {json}`; `CAMERA a|b` -> `OK CAMERA`
  *
  * The tool's network has no internet, so Android never makes it the default
- * network: requests are bound to it explicitly once it shows up with a
+ * network: the UDP socket is bound to it explicitly once it shows up with a
  * 192.168.7.x address. Without such a network (emulator, or a device that
- * routes it anyway) requests fall back to the default routing.
+ * routes it anyway) the socket uses the default routing.
  *
  * Frames are decoded here and drawn onto the preview [Surface] with a Canvas,
  * so the UI keeps the same SurfaceView it uses for the direct UVC camera.
@@ -77,6 +81,10 @@ class BoardCameraSource(context: Context) : CameraSource {
     private val surfaceLock = Any()
     private var surface: Surface? = null
     private var reusableBitmap: Bitmap? = null
+
+    /** Newest received JPEG waiting to be drawn. CONFLATED: the reader never
+     *  waits for the renderer; a frame not drawn yet is replaced by a newer one. */
+    private var frames = Channel<ByteArray>(Channel.CONFLATED)
 
     private val callbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
 
@@ -130,11 +138,14 @@ class BoardCameraSource(context: Context) : CameraSource {
                     .onFailure { Log.w(TAG, "requestNetwork transport=$transport failed", it) }
             }
         }.onFailure { Log.w(TAG, "Network callback not registered", it) }
-        s.launch { streamLoop() }
-        s.launch { statusLoop() }
+        frames = Channel(Channel.CONFLATED)
+        s.launch { receiveLoop() }
+        s.launch { helloLoop() }
+        s.launch(Dispatchers.Default) { renderLoop() }
     }
 
     override fun stop() {
+        send("BYE")
         scope?.cancel()
         scope = null
         callbacks.forEach { cb -> runCatching { connectivity.unregisterNetworkCallback(cb) } }
@@ -152,84 +163,201 @@ class BoardCameraSource(context: Context) : CameraSource {
         }
     }
 
-    // --- Live stream ---
+    // --- UDP link (fw 3.7.0: the board has no HTTP server) ---
 
-    private suspend fun streamLoop() {
-        while (currentCoroutineContextActive()) {
-            try {
-                val conn = open("/stream", readTimeoutMs = STREAM_READ_TIMEOUT_MS)
-                try {
-                    if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
-                    val boundary = conn.contentType
-                        ?.substringAfter("boundary=", "")
-                        ?.trim('"', ' ')
-                        ?.ifEmpty { null }
-                        ?: DEFAULT_BOUNDARY
-                    readParts(BufferedInputStream(conn.inputStream, 64 * 1024), boundary)
-                } finally {
-                    conn.disconnect()
-                }
-            } catch (e: Exception) {
-                if (!currentCoroutineContextActive()) break
-                if (_state.value is CameraState.Streaming) Log.i(TAG, "Stream ended: ${e.message}")
-                // No board plugged in is the normal case: show "no camera", not an error.
-                _state.value = CameraState.Disconnected
-                lastFrameSize = null
+    @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var lastLiveFrameAt = 0L
+    @Volatile private var stillWaiter: CompletableDeferred<ByteArray>? = null
+    @Volatile private var replyWaiter: Pair<(String) -> Boolean, CompletableDeferred<String>>? = null
+    private val live = Assembler()
+    private val still = Assembler()
+
+    /** Collects the datagrams of one image (24-byte header, see firmware net_app.h). */
+    private class Assembler {
+        var seq = -1L
+        var chunks = 0
+        var total = 0
+        var received = 0
+        var parts: Array<ByteArray?> = emptyArray()
+        var lastChunkAt = 0L
+
+        /** Returns the JPEG when [d] completes the image. */
+        fun add(d: ByteArray, n: Int, seqIn: Long, chunk: Int, chunksIn: Int, totalIn: Int): ByteArray? {
+            if (seqIn != seq || chunksIn != chunks) {
+                seq = seqIn; chunks = chunksIn; total = totalIn; received = 0
+                parts = arrayOfNulls(chunksIn)
             }
-            delay(RETRY_DELAY_MS)
+            lastChunkAt = System.currentTimeMillis()
+            if (chunk !in 0 until chunks || parts[chunk] != null) return null
+            parts[chunk] = d.copyOfRange(HDR, n)
+            if (++received < chunks) return null
+            val out = ByteArray(total)
+            var off = 0
+            for (p in parts) { val b = p!!; System.arraycopy(b, 0, out, off, minOf(b.size, total - off)); off += b.size }
+            seq = -1L
+            return out
         }
     }
 
-    private suspend fun readParts(input: InputStream, boundary: String) {
-        val marker = "--$boundary"
-        while (currentCoroutineContextActive()) {
-            // Skip to the boundary line, then read the part headers.
-            var line = readLine(input) ?: return
-            while (!line.startsWith(marker)) line = readLine(input) ?: return
-            var length = -1
-            while (true) {
-                val header = readLine(input) ?: return
-                if (header.isEmpty()) break
-                val colon = header.indexOf(':')
-                if (colon > 0 && header.substring(0, colon).trim().equals("Content-Length", true)) {
-                    length = header.substring(colon + 1).trim().toIntOrNull() ?: -1
-                }
-            }
-            if (length <= 0 || length > MAX_FRAME_BYTES) {
-                throw IOException("stream part without a usable Content-Length")
-            }
-            val jpeg = ByteArray(length)
-            readFully(input, jpeg)
-            latestJpeg = jpeg
-            showFrame(jpeg)
+    private fun send(msg: String) {
+        val s = socket ?: return
+        runCatching {
+            val b = msg.toByteArray(Charsets.US_ASCII)
+            s.send(DatagramPacket(b, b.size, InetAddress.getByName(BOARD_HOST), BOARD_PORT))
         }
+    }
+
+    /** Keeps the socket bound to the board's network, receives everything. */
+    private suspend fun receiveLoop() {
+        val buf = ByteArray(2048)
+        while (currentCoroutineContextActive()) {
+            val net = boardNetwork
+            val s = runCatching {
+                DatagramSocket().apply {
+                    soTimeout = 500
+                    receiveBufferSize = 4 * 1024 * 1024
+                    net?.bindSocket(this)
+                }
+            }.getOrElse { e ->
+                Log.w(TAG, "UDP socket failed: ${e.message}")
+                delay(RETRY_DELAY_MS); continue
+            }
+            socket = s
+            send("HELLO $APP_KEY")
+            try {
+                while (currentCoroutineContextActive() && boardNetwork == net) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        s.receive(pkt)
+                    } catch (e: SocketTimeoutException) {
+                        checkStale(); continue
+                    }
+                    handle(pkt.data, pkt.length)
+                }
+            } catch (e: Exception) {
+                if (currentCoroutineContextActive()) Log.i(TAG, "UDP link: ${e.message}")
+            } finally {
+                socket = null
+                runCatching { s.close() }
+            }
+            if (net == boardNetwork) delay(RETRY_DELAY_MS)
+        }
+    }
+
+    /** HELLO every second (the board drops an app silent for 3 s); STATUS every 2 s. */
+    private suspend fun helloLoop() {
+        var n = 0
+        while (currentCoroutineContextActive()) {
+            send("HELLO $APP_KEY")
+            if (n++ % 2 == 0) send("STATUS")
+            checkStale()
+            delay(HELLO_PERIOD_MS)
+        }
+    }
+
+    private fun checkStale() {
+        if (_state.value is CameraState.Streaming &&
+            System.currentTimeMillis() - lastLiveFrameAt > STALE_MS
+        ) {
+            Log.i(TAG, "No video from the board")
+            _state.value = CameraState.Disconnected
+            lastFrameSize = null
+        }
+    }
+
+    private fun handle(d: ByteArray, n: Int) {
+        if (n >= HDR && d[0] == 'B'.code.toByte() && d[1] == 'W'.code.toByte()) {
+            val bb = ByteBuffer.wrap(d, 0, n).order(ByteOrder.LITTLE_ENDIAN)
+            val kind = d[2].toInt()
+            val seq = bb.getInt(4).toLong() and 0xFFFFFFFFL
+            val chunk = bb.getShort(8).toInt() and 0xFFFF
+            val chunks = bb.getShort(10).toInt() and 0xFFFF
+            val total = bb.getInt(12)
+            if (total <= 0 || total > MAX_FRAME_BYTES) return
+            if (kind == KIND_STILL) {
+                val jpeg = still.add(d, n, seq, chunk, chunks, total) ?: return
+                send("GOT $seq")
+                stillWaiter?.complete(jpeg)
+            } else {
+                val jpeg = live.add(d, n, seq, chunk, chunks, total) ?: return
+                if (kind == KIND_LIVE) {
+                    latestJpeg = jpeg
+                    lastLiveFrameAt = System.currentTimeMillis()
+                    frames.trySend(jpeg)
+                }
+                // KIND_PLACEHOLDER ("NO CAMERA"): board up, no camera -> stay Disconnected.
+            }
+            return
+        }
+        val msg = String(d, 0, n, Charsets.UTF_8)
+        when {
+            msg.startsWith("STATUS ") -> runCatching { onStatus(JSONObject(msg.substring(7))) }
+            else -> replyWaiter?.let { (matches, w) -> if (matches(msg)) w.complete(msg) }
+        }
+    }
+
+    /** Sends [cmd] and waits for the reply to it: "OK|BUSY|ERR <first word of cmd>". */
+    private suspend fun request(cmd: String, timeoutMs: Long = REPLY_TIMEOUT_MS): String? {
+        val word = cmd.substringBefore(' ')
+        val w = CompletableDeferred<String>()
+        replyWaiter = { m: String -> m.substringAfter(' ').substringBefore(' ') == word } to w
+        send(cmd)
+        return withTimeoutOrNull(timeoutMs) { w.await() }.also { replyWaiter = null }
+    }
+
+    private suspend fun renderLoop() {
+        var count = 0
+        var since = System.nanoTime()
+        for (jpeg in frames) {
+            runCatching { showFrame(jpeg) }.onFailure { Log.w(TAG, "Frame not drawn", it) }
+            count++
+            val now = System.nanoTime()
+            if (now - since >= 5_000_000_000L) {
+                Log.i(TAG, "Live view %.1f fps (%d KB/frame)".format(count * 1e9 / (now - since), jpeg.size / 1024))
+                count = 0
+                since = now
+            }
+        }
+    }
+
+    private fun decode(jpeg: ByteArray): Bitmap? {
+        val reuse = reusableBitmap
+        val opts = BitmapFactory.Options().apply {
+            inMutable = true
+            inBitmap = reuse
+        }
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+        } catch (e: IllegalArgumentException) {
+            // Size changed and the old bitmap cannot be reused.
+            BitmapFactory.decodeByteArray(
+                jpeg, 0, jpeg.size,
+                BitmapFactory.Options().apply { inMutable = true },
+            )
+        } ?: return null
+        reusableBitmap = bitmap
+        return bitmap
     }
 
     private fun showFrame(jpeg: ByteArray) {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-        val w = bounds.outWidth
-        val h = bounds.outHeight
-        if (w <= 0 || h <= 0) return
+        // One decode per frame (the old bounds pre-pass parsed every JPEG twice).
+        val bitmap = decode(jpeg) ?: return
+        val w = bitmap.width
+        val h = bitmap.height
 
         if (lastFrameSize != w to h || _state.value !is CameraState.Streaming) {
+            if (_state.value !is CameraState.Streaming) Log.i(TAG, "Board video (UDP) ${w}x$h")
             lastFrameSize = w to h
             _state.value = CameraState.Streaming(deviceLabel(), w, h)
         }
 
         synchronized(surfaceLock) {
             val target = surface?.takeIf { it.isValid } ?: return
-            val reuse = reusableBitmap?.takeIf { it.width == w && it.height == h }
-            val bitmap = BitmapFactory.decodeByteArray(
-                jpeg, 0, jpeg.size,
-                BitmapFactory.Options().apply {
-                    inMutable = true
-                    inBitmap = reuse
-                },
-            ) ?: return
-            reusableBitmap = bitmap
+            // GPU canvas: the scale to the panel is done by the GPU instead of
+            // the CPU (software lockCanvas cost tens of ms per frame).
             val canvas = try {
-                target.lockCanvas(null)
+                if (android.os.Build.VERSION.SDK_INT >= 26) target.lockHardwareCanvas()
+                else target.lockCanvas(null)
             } catch (e: Exception) {
                 return
             }
@@ -242,7 +370,7 @@ class BoardCameraSource(context: Context) : CameraSource {
                 val dh = (h * scale).toInt()
                 val left = (canvas.width - dw) / 2
                 val top = (canvas.height - dh) / 2
-                canvas.drawBitmap(bitmap, null, Rect(left, top, left + dw, top + dh), null)
+                canvas.drawBitmap(bitmap, null, Rect(left, top, left + dw, top + dh), FILTER_PAINT)
             } finally {
                 runCatching { target.unlockCanvasAndPost(canvas) }
             }
@@ -251,67 +379,46 @@ class BoardCameraSource(context: Context) : CameraSource {
 
     // --- Status (lens, camera state shown in the label) ---
 
-    private suspend fun statusLoop() {
-        while (currentCoroutineContextActive()) {
-            runCatching { fetchStatus() }.onSuccess { json ->
-                val camera = json.optString("camera")
-                val lens = json.optString("lens")
-                val camStatus = json.optString("camera_status")
-                // Dual-lens head (fw 3.4+): the board stays on camera 1 and the
-                // Front/Side buttons pick lens A/B, so the lens is what matters.
-                val text = buildString {
-                    if (lens.isNotEmpty()) append("Lens ").append(lens)
-                    else append(camera.ifEmpty { "?" })
-                    if (camStatus.isNotEmpty() && camStatus != "streaming") {
-                        append(" – ").append(camStatus)
-                    }
-                }
-                if (text != statusText) {
-                    statusText = text
-                    val s = _state.value
-                    if (s is CameraState.Streaming) {
-                        _state.value = s.copy(deviceName = deviceLabel())
-                    }
-                }
+    private fun onStatus(json: JSONObject) {
+        val camera = json.optString("camera")
+        val lens = json.optString("lens")
+        val camStatus = json.optString("camera_status")
+        // Dual-lens head (fw 3.4+): the board stays on camera 1 and the
+        // Front/Side buttons pick lens A/B, so the lens is what matters.
+        val text = buildString {
+            if (lens.isNotEmpty()) append("Lens ").append(lens)
+            else append(camera.ifEmpty { "?" })
+            if (camStatus.isNotEmpty() && camStatus != "streaming") {
+                append(" – ").append(camStatus)
             }
-            delay(STATUS_PERIOD_MS)
         }
-    }
-
-    private fun fetchStatus(): JSONObject {
-        val conn = open("/status.json")
-        try {
-            if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
-            return JSONObject(conn.inputStream.use { it.readBytes() }.decodeToString())
-        } finally {
-            conn.disconnect()
+        if (text != statusText) {
+            statusText = text
+            val s = _state.value
+            if (s is CameraState.Streaming) {
+                _state.value = s.copy(deviceName = deviceLabel())
+            }
         }
     }
 
     private fun deviceLabel(): String =
         "BrakeWise board" + (statusText?.let { " · $it" } ?: "")
 
-    // --- Camera select (HTTP; the ICD's CC21 is the primary path) ---
+    // --- Camera select (UDP; the ICD's CC21 is the primary path) ---
 
-    /** Selects the front/side camera (lens A/B) over HTTP. Returns true on 200. */
+    /** Selects the front/side camera (lens A/B). Returns true when the board confirms. */
     suspend fun selectCamera(side: Boolean): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val conn = open(if (side) "/camera?side" else "/camera?front")
-            try {
-                conn.responseCode == 200
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault(false)
+        request(if (side) "CAMERA b" else "CAMERA a")?.startsWith("OK") == true
     }
 
     // --- Stills ---
 
     /**
-     * Takes a full-resolution still: `GET /still`, then waits for
-     * `/capture.jpg` to serve the new image (0.5–2 s, 6 s worst case) and
-     * writes it to [outputPath]. If the board cannot take a still, the latest
-     * live frame is saved instead.
+     * Takes a full-resolution still: `STILL`, then the board pushes the
+     * picture as soon as it is taken (0.5–2 s, 6 s worst case); it is written
+     * to [outputPath]. A picture missing datagrams is asked for again
+     * (`CAPTURE`). If the board cannot take a still, the latest live frame is
+     * saved instead.
      */
     override suspend fun captureStill(outputPath: String): Result<String> =
         withContext(Dispatchers.IO) {
@@ -331,73 +438,29 @@ class BoardCameraSource(context: Context) : CameraSource {
         }
 
     private suspend fun takeStill(): ByteArray {
-        val previousId = runCatching { fetchStatus().optInt("capture_id", -1) }.getOrDefault(-1)
-
-        // 503 = a still is already in progress; wait for it and ask again.
         val deadline = System.currentTimeMillis() + STILL_TIMEOUT_MS
-        while (true) {
-            val conn = open("/still")
-            val code = try { conn.responseCode } finally { conn.disconnect() }
-            if (code == 202) break
-            if (code != 503 || System.currentTimeMillis() > deadline) {
-                throw IOException("GET /still -> HTTP $code")
+        val waiter = CompletableDeferred<ByteArray>()
+        stillWaiter = waiter
+        try {
+            // BUSY = a still is already in progress; wait for it and ask again.
+            while (true) {
+                val r = request("STILL")
+                if (r != null && r.startsWith("OK STILL")) break
+                if (System.currentTimeMillis() > deadline) throw IOException("STILL -> ${r ?: "no reply"}")
+                delay(POLL_MS)
             }
-            delay(POLL_MS)
-        }
-
-        while (System.currentTimeMillis() < deadline) {
-            delay(POLL_MS)
-            val conn = open("/capture.jpg")
-            try {
-                when (conn.responseCode) {
-                    200 -> {
-                        val id = conn.getHeaderField("X-Capture-Id")?.toIntOrNull()
-                        if (id == null || id != previousId) {
-                            return conn.inputStream.use { it.readBytes() }
-                        }
-                    }
-                    503, 404 -> Unit // still being taken
-                    else -> throw IOException("GET /capture.jpg -> HTTP ${conn.responseCode}")
+            while (System.currentTimeMillis() < deadline) {
+                val jpeg = withTimeoutOrNull(POLL_MS) { waiter.await() }
+                if (jpeg != null) return jpeg
+                // Part of the picture arrived, then nothing: a datagram was lost.
+                if (still.seq >= 0 && System.currentTimeMillis() - still.lastChunkAt > RESEND_AFTER_MS) {
+                    still.lastChunkAt = System.currentTimeMillis()
+                    send("CAPTURE")
                 }
-            } finally {
-                conn.disconnect()
             }
-        }
-        throw IOException("still timed out")
-    }
-
-    // --- HTTP plumbing ---
-
-    private fun open(path: String, readTimeoutMs: Int = READ_TIMEOUT_MS): HttpURLConnection {
-        val url = URL("http://$BOARD_HOST$path")
-        val conn = (boardNetwork?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
-        conn.connectTimeout = CONNECT_TIMEOUT_MS
-        conn.readTimeout = readTimeoutMs
-        conn.useCaches = false
-        conn.setRequestProperty("Connection", "close")
-        // Firmware 3.6.0+ answers only requests that carry the app key.
-        conn.setRequestProperty(APP_KEY_HEADER, APP_KEY)
-        return conn
-    }
-
-    private fun readLine(input: InputStream): String? {
-        val out = ByteArrayOutputStream(64)
-        while (true) {
-            val b = input.read()
-            if (b < 0) return if (out.size() == 0) null else out.toString(Charsets.ISO_8859_1.name())
-            if (b == '\n'.code) break
-            if (b != '\r'.code) out.write(b)
-            if (out.size() > 1024) throw IOException("header line too long")
-        }
-        return out.toString(Charsets.ISO_8859_1.name())
-    }
-
-    private fun readFully(input: InputStream, buf: ByteArray) {
-        var off = 0
-        while (off < buf.size) {
-            val n = input.read(buf, off, buf.size - off)
-            if (n < 0) throw IOException("stream closed mid-frame")
-            off += n
+            throw IOException("still timed out")
+        } finally {
+            stillWaiter = null
         }
     }
 
@@ -415,18 +478,21 @@ class BoardCameraSource(context: Context) : CameraSource {
 
     companion object {
         private const val TAG = "BoardCameraSource"
+        private val FILTER_PAINT = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
         const val BOARD_HOST = "192.168.7.1"
 
-        /** Sent on every request; the tool (fw 3.6.0+) refuses requests
-         *  without it, so the tool can only be used from the apps. */
-        const val APP_KEY_HEADER = "X-BrakeWise-Key"
+        const val BOARD_PORT = 5005
+
+        /** Sent in every HELLO; the tool answers only apps that know it. */
         const val APP_KEY = "bef241eb9bdc4382b2815fabdd5bd23a"
-        private const val DEFAULT_BOUNDARY = "brakewiseframe"
-        private const val CONNECT_TIMEOUT_MS = 1500
-        private const val READ_TIMEOUT_MS = 3000
-        private const val STREAM_READ_TIMEOUT_MS = 8000 // the stream holds during a still
+        private const val HDR = 24
+        private const val KIND_LIVE = 1
+        private const val KIND_STILL = 2
         private const val RETRY_DELAY_MS = 1000L
-        private const val STATUS_PERIOD_MS = 2000L
+        private const val HELLO_PERIOD_MS = 1000L
+        private const val REPLY_TIMEOUT_MS = 1000L
+        private const val STALE_MS = 8000L // live pauses while a still is taken
+        private const val RESEND_AFTER_MS = 500L
         private const val POLL_MS = 250L
         private const val STILL_TIMEOUT_MS = 8000L
         private const val MAX_FRAME_BYTES = 2 * 1024 * 1024

@@ -1,0 +1,62 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+/**
+ * Pinhole camera intrinsics for a specific frame size, in pixels of that
+ * frame. Lens distortion is deliberately not modeled yet: the 100-deg lens
+ * certainly has significant distortion, but it is unknown until a real
+ * camera calibration is run (see LASER_DEPTH_CAD_HANDOFF.md). The empirical
+ * gap-model fit in [LaserCalibration] absorbs distortion *along the spot
+ * trajectory*, which is what depth accuracy actually depends on.
+ */
+data class CameraIntrinsics(
+    val fx: Double,
+    val fy: Double,
+    val cx: Double,
+    val cy: Double,
+    val widthPx: Int,
+    val heightPx: Int,
+) {
+
+    /**
+     * Intrinsics for a 4:3 frame produced from the native 16:9 sensor by the
+     * module's ISP: a centered horizontal crop to 4:3 (1280x720 -> 960x720)
+     * followed by a uniform scale to the requested size. This matches how
+     * both the app's 640x480 stream and the 1920x1440 reference stills
+     * relate to the native mode. Focal length in native pixels is unchanged
+     * by the crop; the scale multiplies fx/fy/cx/cy alike.
+     */
+    fun croppedAndScaledTo(newWidthPx: Int, newHeightPx: Int): CameraIntrinsics {
+        // Width of the centered source crop that has the target aspect ratio.
+        val targetAspect = newWidthPx.toDouble() / newHeightPx
+        val cropWidth = heightPx * targetAspect
+        val cropX0 = (widthPx - cropWidth) / 2.0
+        val scale = newHeightPx.toDouble() / heightPx
+        return CameraIntrinsics(
+            fx = fx * scale,
+            fy = fy * scale,
+            cx = (cx - cropX0) * scale,
+            cy = cy * scale,
+            widthPx = newWidthPx,
+            heightPx = newHeightPx,
+        )
+    }
+
+    companion object {
+        /**
+         * Nominal OV9734 intrinsics at the native 1280x720 mode, from the
+         * handoff's "100 deg = horizontal FOV" reading (fx = 640/tan(50deg)).
+         * NOMINAL ONLY: the FOV axis is unconfirmed (diagonal would mean
+         * fx = 616.2) and no real calibration has been run. Marked so the
+         * uncertainty is impossible to miss at call sites.
+         */
+        val NOMINAL_UNCALIBRATED_NATIVE = CameraIntrinsics(
+            fx = 537.0, fy = 537.0, cx = 640.0, cy = 360.0,
+            widthPx = 1280, heightPx = 720,
+        )
+
+        /** Nominal intrinsics at the app's 640x480 UVC stream/capture size. */
+        val NOMINAL_UNCALIBRATED_640x480 =
+            NOMINAL_UNCALIBRATED_NATIVE.croppedAndScaledTo(640, 480)
+    }
+}
+

@@ -1,0 +1,18 @@
+package __PACKAGE_NAME__.uvccamera
+
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+
+/**
+ * Android reports composite UVC cameras with a non-video device class, so a
+ * camera is identified by either its device class or one of its interfaces.
+ */
+internal fun UsbDevice.isUvcCamera(): Boolean {
+    if (deviceClass == UsbConstants.USB_CLASS_VIDEO) {
+        return true
+    }
+
+    return (0 until interfaceCount).any { index ->
+        getInterface(index).interfaceClass == UsbConstants.USB_CLASS_VIDEO
+    }
+}
