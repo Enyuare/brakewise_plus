@@ -1,72 +1,110 @@
-# BrakeWise Plus — iPhone app
+# BrakeWise Monorepo
 
-SwiftUI app for the BrakeWise Plus tool, matching the tablet app's ATI look.
-It talks to the tool over the USB cable only: the tool appears to the iPhone as
-a wired Ethernet adapter (CDC-NCM, tool = `192.168.7.1`) and serves everything
-over HTTP — live video (`/stream`), live tread depth (`/tread.events`), lens
-switch (`/camera`), illumination (`/led`) and full-resolution pictures
-(`/still` + `/capture.jpg`). No MIDI is needed on the iPhone.
+Welcome to the **BrakeWise** monorepo! This repository houses the entire BrakeWise ecosystem, unified under a high-performance **Bun**-powered monorepo structure. By bringing all components of the codebase together, we streamline our dependency management, enable seamless code sharing, and unify testing and deployment pipelines.
 
-Needs tool firmware **3.4.11 or later**; the tool-button prompt (switch
-camera / take picture / record tread depth) needs **3.5.0**. Pictures go to Photos and to the
-Files app (On My iPhone › BrakeWise Plus › Captures).
+## Project Overview
 
-## Build and install (needs a Mac)
+BrakeWise is a comprehensive brake inspection and reporting system. It consists of three primary components:
 
-You need a Mac with **Xcode 15 or newer** (free from the Mac App Store), an
-Apple ID, and the iPhone with its cable. iOS 16 or newer.
+1. **`apps/mobile-inspection`** (Technician Mobile App)
+   - **What it is:** A React Native mobile app (via Expo SDK 57 / React Native 0.86) built specifically for service technicians.
+   - **Functionality:** Allows technicians to create sessions, capture tire/brake photos using a USB borescope (or built-in camera), soft-delete bad takes, and receive real-time, AI-powered brake pad thickness measurements (scoring) from the backend.
+   - **Core Tech:** React Native, Expo Router, NativeWind (Tailwind CSS), expo-sqlite + Drizzle ORM, custom UVC camera drivers (Android) & Vision Camera (iOS).
 
-1. Copy this `ios_app` folder to the Mac.
-2. Install XcodeGen once (it turns `project.yml` into an Xcode project):
-   ```
-   brew install xcodegen          # Homebrew: https://brew.sh
-   ```
-3. Generate the project and open it:
-   ```
-   cd ios_app
-   xcodegen
-   open BrakeWisePlus.xcodeproj
-   ```
-4. In Xcode, select the **BrakeWisePlus** target › **Signing & Capabilities**:
-   tick *Automatically manage signing* and pick your **Team** (add your Apple
-   ID under Xcode › Settings › Accounts if the list is empty). If Xcode says
-   the bundle ID is taken, change `com.enyuare.brakewiseplus` to something
-   unique, e.g. `com.enyuare.brakewiseplus.yourname`.
-5. On the iPhone: Settings › Privacy & Security › **Developer Mode** › On
-   (the phone restarts). This option only appears after the iPhone has been
-   connected to Xcode once.
-6. Plug the iPhone into the Mac, pick it as the run destination at the top of
-   Xcode, and press **Run** (⌘R).
-7. The first time, the iPhone will refuse to open an app from an unknown
-   developer: Settings › General › **VPN & Device Management** › your Apple
-   ID › **Trust**. Then open the app.
+2. **`apps/web-dashboard`** (Customer Portal & Server)
+   - **What it is:** A lightweight customer dashboard served by Bun on Google Cloud Run, backed by Google BigQuery.
+   - **Functionality:** Provides a secure, unguessable GUID-based URL for each shop to view their aggregate brake inspection reports, interactive status tables, and the original inspection photos with the brake result drawn on them.
+   - **Core Tech:** Bun (`Bun.serve`), React 19 + TypeScript (static build), Google BigQuery (JSON-backed GCS tables), Docker, Google Cloud Run.
 
-With a free Apple ID the app stops opening after **7 days**; press Run again
-to reinstall. A paid Apple Developer account (99 USD/year) gives 1-year
-installs and TestFlight for handing it to other people.
+3. **`packages/shared`** (Shared Business Logic & Types)
+   - **What it is:** A shared, platform-agnostic TypeScript package containing cross platform domain types, configuration schemas, mathematical scoring thresholds, and state machine transitions.
+   - **Benefit:** Eliminates duplication between the native app and the web dashboard (e.g., ensuring measurement-to-status calculations match perfectly on both devices).
 
-## Using it
+---
 
-1. Plug the tool into the iPhone (USB-C iPhone: straight in; Lightning
-   iPhone: Apple's Lightning to USB 3 Camera Adapter, with power plugged in).
-2. Open the app. When iOS asks to **find devices on your local network**, tap
-   **Allow** — without it the app cannot reach the tool. (Change it later in
-   Settings › BrakeWise Plus › Local Network.)
-3. The header shows **Connected**, the camera starts within a few seconds and
-   *Tread depth* shows **Live**.
-4. Front/Side switches lens A/B; *Take picture* saves a full-resolution
-   picture; the first time, allow adding to Photos.
+## Monorepo Layout
 
-If it stays on "No tool": open Safari at `http://192.168.7.1` — if the tool's
-own page doesn't load either, the cable/adapter or tool is the problem, not
-the app.
+```text
+brakewise/
+├── package.json              # Monorepo root configuration (Bun workspaces)
+├── bunfig.toml               # Bun configuration
+├── README.md                 # This file
+├── ARCHITECTURE.md           # Monorepo architecture & shared core guide
+├── apps/
+│   ├── mobile-inspection/    # Mobile app (technician portal)
+│   └── web-dashboard/        # Customer web dashboard
+└── packages/
+    └── shared/                 # Shared TypeScript models, logic & scoring rules
+```
 
-## Files
+---
 
-| File | What |
-|---|---|
-| `BoardClient.swift` | HTTP to the tool: status, camera, LED, still; MJPEG and tread-event streams |
-| `ToolModel.swift` | App state: connection, video, depth, pictures, log |
-| `ContentView.swift` | The screen |
-| `Theme.swift` | ATI colours and shared pieces |
-| `project.yml` | XcodeGen spec (bundle ID, iOS 16, Info.plist keys) |
+## Getting Started & Commands
+
+This repository uses **Bun Workspaces** for lightning-fast package management and unified scripts execution. You can install all dependencies and run workspace scripts directly from the monorepo root.
+
+### 1. Install Dependencies
+
+Installs all dependencies across all apps and packages inside the monorepo and links workspaces:
+```bash
+bun install
+```
+
+### 2. Workspace Scripts
+
+Use the following commands from the root directory to run, build, or test specific apps inside the monorepo.
+
+#### **Web Dashboard (`apps/web-dashboard`)**
+
+- **Start Development Server** (with hot-reloading for server & client):
+  ```bash
+  bun run dev:web
+  ```
+- **Build Production Assets** (compiles & bundles static frontend):
+  ```bash
+  bun run build:web
+  ```
+- **Run Production Server**:
+  ```bash
+  bun run start:web
+  ```
+
+#### **Mobile Inspection (`apps/mobile-inspection`)**
+
+- **Start Development Server (Metro Bundler)**:
+  ```bash
+  bun run start:mobile
+  ```
+- **Build Android Native Project**:
+  ```bash
+  bun run build:android
+  ```
+- **Build iOS Native Project for Xcode**:
+  ```bash
+  bun run build:ios
+  ```
+- **Run Unit Tests**:
+  ```bash
+  bun run test:mobile
+  ```
+- **Run Linter**:
+  ```bash
+  bun run lint:mobile
+  ```
+
+For local iOS builds, make sure macOS is using full Xcode, not only Command Line Tools:
+
+```bash
+xcode-select -p
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+After `bun run build:ios`, open `apps/mobile-inspection/ios/BrakeWise.xcworkspace` in Xcode to install on a local device.
+
+---
+
+## Technical Documentation
+
+For details on the monorepo design, core business rules refactoring, and step-by-step migration guide, please refer to:
+- **[apps/mobile-inspection/README.md](./apps/mobile-inspection/README.md)** — Mobile app deep-dive.
+- **[apps/web-dashboard/README.md](./apps/web-dashboard/README.md)** — Dashboard deep-dive.

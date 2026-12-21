@@ -1,0 +1,1030 @@
+/* Customer documents, printed to PDF from the browser.
+   - General report (.gr-*): design #13 "Vehicle Inspection Report".
+   - Clipboard form (.cb-*): design #10 "Vehicle Check In · Service Inspection".
+   Sizes, type and text are copied verbatim from the designs and must not
+   change (legal); the clipboard form's spacing and margins follow the Kal Tire
+   letterhead layout instead (see its section below). The general report's status colors are the app palette;
+   the clipboard form keeps the design's own colors. */
+
+/* Screen shell around a document */
+.report-page-shell {
+  min-height: 100vh;
+  padding: 24px;
+  box-sizing: border-box;
+  background: #e8edf1;
+  color: #18242e;
+}
+
+.report-actions {
+  width: min(820px, 100%);
+  margin: 0 auto 16px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+}
+
+.report-actions button {
+  border: 0;
+  border-radius: 8px;
+  padding: 10px 18px;
+  background: var(--header-bg);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.report-state {
+  width: min(820px, 100%);
+  margin: 0 auto;
+  padding: 60px 44px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: #fff;
+  text-align: center;
+  box-shadow: 0 12px 32px rgba(20, 36, 48, 0.14);
+}
+
+.report-state-error h1 {
+  color: #b42318;
+}
+
+.gr-sheet,
+.cb-sheet {
+  margin: 0 auto;
+  box-shadow: 0 12px 32px rgba(20, 36, 48, 0.14);
+}
+
+/* ------------------------------------------------------------------------
+   General report (design #13), 820 x 1180 */
+
+.gr-sheet {
+  /* App status palette: BRAKE_RESULT_COLORS in packages/shared/src/brakeResult.ts
+     (mobile tailwind score-* and the dashboard's --status-* use the same values) */
+  --gr-green: #3BCC42;
+  --gr-yellow: #FFCC2B;
+  --gr-red: #F75151;
+  --gr-gray: #90A4AE;
+  --gr-surface: #DDE1E6; /* BRAKE_RESULT_COLORS.surface */
+  --gr-photo-bg: #2A2626; /* BRAKE_RESULT_COLORS.photoBackground */
+  --gr-ink: #111111; /* BRAKE_RESULT_COLORS.ink */
+
+  width: 820px;
+  height: 1180px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: var(--gr-surface);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: #1E293B;
+  overflow: hidden;
+}
+
+.gr-sheet * {
+  box-sizing: border-box;
+}
+
+.gr-card {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.gr-card-header {
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #E2E8F0;
+}
+
+.gr-header-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0 0 10px;
+}
+
+.gr-title {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 800;
+  color: #1E293B;
+}
+
+.gr-brand-logo {
+  display: block;
+  height: 34px;
+  width: auto;
+}
+
+.gr-shop-logo {
+  width: 130px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gr-shop-logo img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.gr-card-info {
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #E2E8F0;
+}
+
+.gr-card-info-2 {
+  border-width: 2px;
+}
+
+.gr-h2 {
+  margin: 0;
+  padding-bottom: 8px;
+  border-bottom: 2px solid #B3B3B3;
+  padding-left: 6px;
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #1E293B;
+}
+
+.gr-h2-status {
+  padding: 8px 0 8px 14px;
+}
+
+.gr-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.gr-field {
+  min-width: 0;
+  height: 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 6px;
+}
+
+.gr-field-label {
+  font-size: 12px;
+  line-height: 14px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #64748B;
+}
+
+.gr-field-value {
+  min-height: 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 700;
+  color: #1E293B;
+}
+
+.gr-card-status {
+  gap: 6px;
+  padding: 6px;
+  border: 3px solid #E2E8F0;
+}
+
+.gr-border-green { border-color: var(--gr-green); }
+.gr-border-yellow { border-color: var(--gr-yellow); }
+.gr-border-red { border-color: var(--gr-red); }
+
+.gr-wheel-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px;
+  background: #FFFFFF;
+  border-radius: 10px;
+}
+
+.gr-wheel-cols {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+}
+
+.gr-wheel-col {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gr-wheel-name {
+  text-align: center;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+  color: #1E293B;
+}
+
+.gr-photo {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  border: 2px solid #E2E8F0;
+  border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.gr-photo-frame {
+  width: 100%;
+  height: 100%;
+  flex-shrink: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--gr-photo-bg);
+}
+
+.gr-photo-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.gr-photo-empty {
+  flex-shrink: 0;
+  width: 100%;
+  height: 100%;
+  background: #E6E6E6;
+  border-radius: 9px;
+}
+
+.gr-status {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.gr-status-brake {
+  justify-content: flex-start;
+}
+
+.gr-status-green { background: var(--gr-green); }
+.gr-status-yellow { background: var(--gr-yellow); }
+.gr-status-red { background: var(--gr-red); }
+.gr-status-gray { background: var(--gr-gray); }
+
+.gr-status-incomplete {
+  padding: 3px 8px;
+  border: 2px solid #E2E8F0;
+  background: #FFFFFF;
+}
+
+/* The design's "Add notes..." shows the browser's placeholder gray. Scoped to
+   the sheet so it beats the text color on .gr-notes regardless of rule order. */
+.gr-sheet .gr-placeholder {
+  color: #757575;
+}
+
+.gr-status-label {
+  font-size: 14px;
+  line-height: 17px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--gr-ink);
+}
+
+.gr-status-range {
+  display: block;
+  height: 17px;
+  font-size: 14px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--gr-ink);
+}
+
+.gr-hidden {
+  visibility: hidden;
+}
+
+.gr-card-notes {
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 10px;
+  padding: 14px;
+  border: 2px solid #E2E8F0;
+}
+
+.gr-notes {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 4px 6px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  font-size: 15px;
+  line-height: 22px;
+  color: #1E293B;
+}
+
+.gr-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 13px 0;
+  font-size: 12px;
+  color: #64748B;
+}
+
+.gr-footer-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gr-wise {
+  color: #0090C4;
+}
+
+/* ------------------------------------------------------------------------
+   Clipboard form (design #10), 816 x 1056 = US Letter at 96 dpi.
+   Every color here is the design's own. It prints on the customer's
+   pre-printed letterhead, so spacing and margins follow the letterhead layout
+   (kal-tire-vehicle-check-in.html): no logo, the form starts 1.25in (120px)
+   from the top, 0.5in (48px) side margins, 7.5in (720px) wide, and the red
+   bars overhang the boxes by 0.2in on the left. */
+
+.cb-sheet {
+  width: 816px;
+  height: 1056px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 120px 48px 0;
+  background: #FFFFFF;
+  font-family: 'Montserrat', 'Helvetica Neue', Arial, sans-serif;
+  color: #2B2B2B;
+  overflow: hidden;
+}
+
+.cb-sheet * {
+  box-sizing: border-box;
+}
+
+.cb-line-r { border-right: 1px solid #BFC1C4; }
+.cb-line-b { border-bottom: 1px solid #BFC1C4; }
+.cb-line-l { border-left: 1px solid #BFC1C4; }
+
+.cb-top {
+  flex-shrink: 0;
+}
+
+/* 0.25in bar flush with the box's right edge, overhanging its left by 0.2in;
+   the initials circle straddles the bar's right end */
+.cb-banner {
+  position: relative;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.cb-banner-bar {
+  position: absolute;
+  left: -19px;
+  right: 0;
+  top: 0;
+  height: 24px;
+  border-radius: 12px 0 0 12px;
+  background: #D8463E;
+}
+
+.cb-banner-title {
+  position: absolute;
+  left: -19px;
+  right: 0;
+  top: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #FFFFFF;
+}
+
+.cb-banner-by {
+  position: absolute;
+  right: 43px;
+  top: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: #3B1D1A;
+}
+
+.cb-initials {
+  position: absolute;
+  right: -12px;
+  top: -10px;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 3px solid #333333;
+  background: #FFFFFF;
+}
+
+.cb-service {
+  flex-shrink: 0;
+}
+
+.cb-info {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-auto-rows: 21px;
+  border-left: 1px solid #BFC1C4;
+  border-right: 1px solid #BFC1C4;
+}
+
+.cb-info-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.cb-field {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border-bottom: 1px solid #BFC1C4;
+}
+
+.cb-field.cb-no-b {
+  border-bottom: none;
+}
+
+.cb-field-label {
+  flex-shrink: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+}
+
+/* A filled-in value: the design's blue input text */
+.cb-value {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1D4ED8;
+}
+
+.cb-hint {
+  color: #C4C6C9;
+  font-weight: 500;
+}
+
+/* A value too long for its cell: ClipboardForm's TireDetails shrinks it to
+   fit, and it truncates only below the smallest size */
+.cb-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-block {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: #F3F4F5;
+}
+
+.cb-block-tires {
+  padding-bottom: 0;
+}
+
+.cb-block-header {
+  height: 19px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #A9AAAD;
+  font-size: 13px;
+  font-weight: 600;
+  color: #2E2E2E;
+}
+
+.cb-tires-header,
+.cb-tires-body,
+.cb-tires-footer {
+  display: grid;
+  grid-template-columns: 36.5% 27% 1fr;
+}
+
+.cb-tires-header {
+  height: 19px;
+  background: #A9AAAD;
+  font-size: 13px;
+  font-weight: 600;
+  color: #2E2E2E;
+}
+
+.cb-tires-header span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cb-tires-body {
+  height: 127px;
+  border-bottom: 1px solid #BFC1C4;
+}
+
+.cb-tires-footer {
+  height: 24px;
+}
+
+.cb-hint-cell {
+  display: flex;
+}
+
+.cb-quad {
+  height: 126px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  background: #F3F4F5;
+}
+
+.cb-brakes-body .cb-quad {
+  height: 115px;
+}
+
+.cb-quad-cell {
+  min-width: 0;
+  display: flex;
+}
+
+.cb-wheel {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 6px 10px 8px;
+}
+
+.cb-wheel-top {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.cb-wheel-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #2B2B2B;
+}
+
+.cb-wheel-entry {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.cb-wheel-value {
+  width: 48px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px;
+  border-bottom: 1.5px solid #333333;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1D4ED8;
+}
+
+.cb-wheel-value-right {
+  justify-content: flex-end;
+}
+
+.cb-wheel-unit {
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+  white-space: nowrap;
+}
+
+.cb-ovals {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+}
+
+.cb-oval {
+  width: 28px;
+  height: 16px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+  border: 2.5px solid transparent;
+  font: 800 10px/1 'Montserrat', Arial, sans-serif;
+  color: #1F1F1F;
+}
+
+.cb-oval-g { background: #7BB06A; }
+.cb-oval-y { background: #E8DA43; }
+.cb-oval-r { background: #E27474; }
+.cb-oval-g::after { content: "G"; }
+.cb-oval-y::after { content: "Y"; }
+.cb-oval-r::after { content: "R"; }
+
+.cb-recs {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #F3F4F5;
+  border-left: 1px solid #BFC1C4;
+  border-right: 1px solid #BFC1C4;
+}
+
+.cb-recs-list {
+  padding-top: 4px;
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-rec {
+  height: 19px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+}
+
+.cb-checkbox {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  border: 1.5px solid #333333;
+  border-radius: 2px;
+  background: #FFFFFF;
+}
+
+.cb-placard-title {
+  margin-top: auto;
+  padding-bottom: 3px;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+}
+
+.cb-placard {
+  height: 22px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-top: 1px solid #BFC1C4;
+}
+
+.cb-front-grid {
+  display: grid;
+  grid-template-columns: 48.5% 1fr;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(3, 20px);
+  padding: 6px 10px 0;
+}
+
+.cb-front-item {
+  height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.cb-front-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+  white-space: nowrap;
+}
+
+.cb-comment {
+  height: 21px;
+  display: flex;
+  padding: 0 10px;
+  border-bottom: 1px solid #BFC1C4;
+}
+
+.cb-comment-center {
+  align-items: center;
+}
+
+.cb-comment-fill {
+  flex: 1 1 0;
+  height: auto;
+  border-bottom: none;
+}
+
+.cb-comment-tall {
+  height: 28px;
+}
+
+.cb-comment-label {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #B8BABD;
+}
+
+.cb-brakes-body {
+  height: 115px;
+  display: grid;
+  grid-template-columns: 42% 1fr;
+}
+
+.cb-brakes-side {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-wear {
+  height: 60px;
+  display: flex;
+  gap: 6px;
+  padding: 0 8px;
+}
+
+.cb-pick {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background: transparent;
+  color: #2B2B2B;
+}
+
+.cb-wear-label {
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.cb-chart {
+  height: 88px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 0 0 4px;
+  border-left: 1px solid #BFC1C4;
+  border-right: 1px solid #BFC1C4;
+  background: #FFFFFF;
+}
+
+.cb-chart-bars {
+  display: flex;
+  align-items: flex-end;
+  padding: 0 70px 0 56px;
+}
+
+.cb-chart-bar {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.cb-chart-label {
+  text-align: center;
+  font-size: 13px;
+  font-weight: 500;
+  color: #2B2B2B;
+}
+
+.cb-chart-base {
+  height: 6px;
+  margin: 0 30px 0 26px;
+  background: #333333;
+}
+
+.cb-check-row {
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  border-bottom: 1px solid #BFC1C4;
+}
+
+.cb-choices {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cb-choices-wide {
+  gap: 22px;
+}
+
+.cb-choice-wrap {
+  display: contents;
+}
+
+.cb-choice {
+  flex-shrink: 0;
+  min-width: 22px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: #2B2B2B;
+}
+
+.cb-choices-wide .cb-choice {
+  font-size: 14px;
+}
+
+.cb-slash {
+  font-size: 13px;
+  color: #2B2B2B;
+}
+
+.cb-check-label {
+  flex-shrink: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #2B2B2B;
+}
+
+.cb-spacer {
+  width: 16px;
+}
+
+.cb-pressure {
+  width: 181px;
+  height: 18px;
+}
+
+.cb-rotation-header {
+  height: 19px;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 54% 1fr;
+  background: #A9AAAD;
+}
+
+.cb-rotation-header span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #2E2E2E;
+}
+
+.cb-rotation-body {
+  height: 113px;
+  display: grid;
+  grid-template-columns: 54% 1fr;
+  border-bottom: 1px solid #BFC1C4;
+  border-left: 1px solid #BFC1C4;
+  border-right: 1px solid #BFC1C4;
+}
+
+.cb-rotation-comments {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #BFC1C4;
+}
+
+.cb-rotation-picks {
+  display: flex;
+  gap: 4px;
+  padding: 2px 8px;
+}
+
+.cb-rotation-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------------
+   Print */
+
+/* One unnamed page rule: the production minifier drops the space in named
+   rules ("@page general-report" -> "@pagegeneral-report"), which browsers
+   then ignore. A PDF holds one document, so a single rule is enough; the
+   general report gets its 0.25in margin from the shell below; the clipboard
+   form carries its letterhead margins in its own padding. Print at 100% /
+   actual size with browser headers and footers off. */
+@page {
+  size: letter portrait;
+  margin: 0;
+}
+
+@media print {
+  body {
+    background: #fff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .report-page-shell {
+    min-height: auto;
+    padding: 0;
+    background: #fff;
+  }
+
+  .report-actions {
+    display: none;
+  }
+
+  .gr-sheet,
+  .cb-sheet {
+    box-shadow: none;
+    break-inside: avoid;
+  }
+
+  /* The general report sits inside a 0.25in margin (the clipboard form is
+     full bleed) */
+  .report-page-shell:has(.gr-sheet) {
+    padding: 0.25in;
+  }
+
+  /* 820 x 1180 onto Letter inside 0.25in margins (768 x 1008 px): the whole
+     sheet scales as one, so its layout is unchanged */
+  .gr-sheet {
+    zoom: 0.85;
+  }
+}

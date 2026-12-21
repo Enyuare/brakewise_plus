@@ -1,0 +1,19 @@
+{
+  "name": "brakewise-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:web": "cd apps/web-dashboard && bun run dev",
+    "build:web": "cd apps/web-dashboard && bun run build",
+    "start:web": "cd apps/web-dashboard && bun run start",
+    "start:mobile": "bun --cwd apps/mobile-inspection expo start",
+    "build:android": "cd apps/mobile-inspection && bun run build:android",
+    "build:ios": "cd apps/mobile-inspection && bun run build:ios",
+    "test:mobile": "bun --cwd apps/mobile-inspection jest",
+    "lint:mobile": "bun --cwd apps/mobile-inspection expo lint"
+  }
+}

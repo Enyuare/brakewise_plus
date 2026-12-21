@@ -1,0 +1,1034 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+/**
+ * One measured calibration sample: the two spot centroids observed with a
+ * flat matte target at a known, measured distance. Matches the JSON shape
+ * documented for future calibration datasets:
+ *
+ * ```json
+ * {"distance_mm": 100.0, "left_u": 0.0, "left_v": 0.0, "right_u": 0.0, "right_v": 0.0}
+ * ```
+ *
+ * u/v are pixels in the frame size the calibration was captured at
+ * (recorded separately as [LaserCalibration.referenceWidthPx]).
+ *
+ * "left"/"right" mean the IMAGE-left and IMAGE-right spot as seen on
+ * screen — not the mounting side of the laser (beyond the ~50.5 mm beam
+ * crossover the image-left spot comes from the right-mounted laser).
+ */
+data class CalibrationPoint(
+    val distanceMm: Double,
+    val leftU: Double,
+    val leftV: Double,
+    val rightU: Double,
+    val rightV: Double,
+) {
+    /**
+     * Euclidean spot separation — the roll-invariant depth observable.
+     *
+     * Both beams lie in the CAD's Y=0 plane, so with an unrolled camera the
+     * separation would be purely horizontal. The real unit is rolled (~32 deg,
+     * measured: dv/du = 0.63 and stable to +-0.5 deg across a capture set), so
+     * |du| alone is the separation foreshortened by cos(roll) and changes if
+     * the camera is ever re-seated. The hypotenuse does not.
+     */
+    val separationPx: Double
+        get() = kotlin.math.hypot(rightU - leftU, rightV - leftV)
+
+    /**
+     * PRIMARY depth observable: horizontal offset between the two spots,
+     * ordered by laser IDENTITY rather than image position.
+     *
+     * Ordering by image position would make this unsigned by construction and
+     * discard the sign that distinguishes the two sides of the beam crossover.
+     * Identity comes from the vertical offset instead: it is constant with
+     * depth on this unit (measured about -114 px at 720p, never near zero in
+     * range), so the upper spot is always the same physical laser. du then
+     * passes smoothly through zero at the crossover rather than folding.
+     */
+    fun signedDuPx(identityMinDvPx: Double): Double {
+        // A vertical offset only identifies the lasers when it is big enough to
+        // carry the information. Below [identityMinDvPx] — including the
+        // coplanar-beam case the CAD handoff warns about, where the nominal
+        // offset is zero — vertical position says nothing, so fall back to image
+        // order. That makes du positive: without identity the sign is not
+        // recoverable, and above the crossover signed and unsigned agree anyway.
+        if (kotlin.math.abs(rightV - leftV) <= identityMinDvPx) return rightU - leftU
+        val upperIsImageLeft = leftV < rightV
+        val upperU = if (upperIsImageLeft) leftU else rightU
+        val lowerU = if (upperIsImageLeft) rightU else leftU
+        return upperU - lowerU
+    }
+
+    /**
+     * The quantity [observable] names, for fitting and for inversion.
+     *
+     * [identityMinDvPx] must be the same value the estimator uses, or a fit and
+     * an inversion can disagree about which spot is which laser and the sign of
+     * du flips between them.
+     */
+    fun observed(observable: DepthObservable, identityMinDvPx: Double): Double =
+        when (observable) {
+            DepthObservable.SIGNED_DU -> signedDuPx(identityMinDvPx)
+            DepthObservable.EUCLIDEAN_SEPARATION -> separationPx
+        }
+
+    /** Horizontal component, unsigned; diagnostics only. */
+    val horizontalGapPx: Double get() = kotlin.math.abs(rightU - leftU)
+    val verticalOffsetPx: Double get() = rightV - leftV
+}
+
+/**
+ * What a gap-model fit minimises when it chooses P, Q and C.
+ *
+ * The two disagree sharply, because a pixel is not worth a constant number of
+ * millimetres: on the shipped curve one reference pixel of du buys 0.07 mm of
+ * depth at 25 mm and 1.31 mm at 130 mm. A [PIXEL] fit is therefore fair in
+ * pixels and badly unfair in depth, weighting the close end roughly 19:1.
+ */
+enum class FitObjective {
+    /**
+     * Least squares on the observable in pixels. Closed-form and what the
+     * bench fits in this file were produced with, so it stays the default and
+     * their constants remain reproducible.
+     */
+    PIXEL,
+
+    /**
+     * Least squares on the inverted depth in millimetres — what a reading is
+     * actually judged by.
+     *
+     * Two measured effects, over dataset 6's 41 usable captures:
+     *
+     *  - **On clean data it is modestly but consistently better.** In-sample
+     *    1.30 mm against [PIXEL]'s 1.69 mm; held-out medians 1.59 vs 1.62 mm
+     *    at six captures, widening to 1.12 vs 1.34 mm at thirty. Worth having,
+     *    not transformative.
+     *  - **On data containing a mis-pair the two diverge completely.** A
+     *    mis-paired capture can sit beyond the model's du asymptote, where no
+     *    physical depth exists. [PIXEL] cannot see that — its residual is in
+     *    pixels — so it happily returns a curve pinned to the edge of the C
+     *    search (5.1 mm RMSE, C at the boundary). DEPTH scores such a
+     *    candidate as infinite, finds no admissible C at all, and throws.
+     *
+     * The second is a feature and callers must expect it: refusing is the
+     * correct response to data that cannot be inverted, and
+     * [FieldCalibrator] both screens mis-pairs out beforehand and treats a
+     * throw as a signal to fall back to a datum-only fit.
+     */
+    DEPTH,
+}
+
+/**
+ * Which measured quantity a [LaserCalibration]'s P/Q/C were fitted against.
+ *
+ * Declared rather than assumed, because the two are NOT interchangeable: the
+ * constants differ numerically, and feeding one observable into a model fitted
+ * for the other yields a plausible-looking but wrong depth.
+ */
+enum class DepthObservable {
+    /**
+     * Identity-ordered horizontal offset ([CalibrationPoint.signedDuPx]).
+     *
+     * The primary observable as of 2026-08-26. On the current unit the pair's
+     * vertical offset is constant with depth while the horizontal offset sweeps
+     * 3.6 -> 181 px over 15-45 mm, so du carries the depth signal essentially
+     * alone. Euclidean separation is markedly worse here: near the close end
+     * d(euclid)/d(du) is about 0.03, so 10 px of real signal moves it 0.3 px, a
+     * 30x loss of resolution, because the constant vertical component dominates
+     * the hypotenuse.
+     */
+    SIGNED_DU,
+
+    /**
+     * Euclidean spot separation, `hypot(du, dv)`.
+     *
+     * Correct for a unit whose beams share a plane so that the vertical offset
+     * scales with du (a rolled camera): the hypotenuse is then invariant to
+     * roll. That describes the 2026-08-24 test-rig fit, which stays validated
+     * to 0.25 mm on its own captures, so it keeps this observable rather than
+     * being silently reinterpreted.
+     */
+    EUCLIDEAN_SEPARATION,
+}
+
+/**
+ * Per-device empirical calibration, deliberately separate from the CAD
+ * geometry ([LaserGeometry]) and from the camera model ([CameraIntrinsics]).
+ *
+ * The primary depth model is the handoff-recommended empirical fit
+ *
+ * ```
+ * gap(Z) = P + Q / (Z - C)        =>        Z = C + Q / (gap - P)
+ * ```
+ *
+ * which absorbs, in one step: fx error, actual laser angles (bore clearance
+ * allows +-1.9 deg each), emitter positions, camera axial position (the C
+ * term) and lens distortion along the spot trajectory. [fromNominal] seeds
+ * P/Q/C from CAD + nominal intrinsics so the app runs before a device is
+ * calibrated, but such estimates carry [calibrated] = false and depth
+ * consumers must treat them as indicative only.
+ *
+ * All pixel-valued parameters are expressed at [referenceWidthPx]; frames of
+ * other sizes (same 4:3 crop) are converted by pure scaling.
+ */
+data class LaserCalibration(
+    /** Frame width the pixel-valued parameters below are expressed at. */
+    val referenceWidthPx: Int,
+    /** Frame height matching [referenceWidthPx]. */
+    val referenceHeightPx: Int,
+    /** Gap-model P (px): asymptotic gap as Z -> infinity. */
+    val gapP: Double,
+    /** Gap-model Q (px*mm): negative beyond the beam crossover. */
+    val gapQ: Double,
+    /** Gap-model C (mm): camera axial-position correction. */
+    val gapC: Double,
+    /**
+     * Expected vertical offset (rightV - leftV) as dv(Z) = vP + vQ/Z, px.
+     * Nominally zero (the CAD has no vertical offset); real units show a
+     * tolerance-driven offset of either sign. Only meaningful as an identity
+     * or sanity cue once [calibrated] is true.
+     */
+    val verticalP: Double,
+    val verticalQ: Double,
+    /**
+     * Per-spot models u(Z) = A + B/Z for the IMAGE-LEFT and IMAGE-RIGHT
+     * spots (named by image side, not mounting side: beyond the crossover
+     * the image-left spot comes from the right-mounted laser). These are
+     * sensitive to camera roll and cx, so they are only trustworthy when
+     * [perSpotCalibrated] — with nominal seeds they can be wildly wrong
+     * and must not be used for validation.
+     */
+    val imageLeftA: Double,
+    val imageLeftB: Double,
+    val imageRightA: Double,
+    val imageRightB: Double,
+    val perSpotCalibrated: Boolean,
+    /** Half-height of the trajectory ROI band around [bandCenterV], px. */
+    val bandHalfHeightPx: Double,
+    /** Vertical center of the expected spot trajectory band, px. */
+    val bandCenterV: Double,
+    /** Depth range this calibration is trusted over, mm. */
+    val minZMm: Double,
+    val maxZMm: Double,
+    /** True only when fitted from real measured distances on this device. */
+    val calibrated: Boolean,
+    /** Human-readable provenance ("CAD nominal", "fit 2026-08-21", ...). */
+    val source: String,
+    /** Which measured quantity [gapP]/[gapQ]/[gapC] were fitted against. */
+    val observable: DepthObservable = DepthObservable.SIGNED_DU,
+    /**
+     * Held-out RMSE of this fit, mm — how far its predictions missed standoffs
+     * it was not fitted on. This is the irreducible model term in a reported
+     * uncertainty: no amount of clean detection makes a reading better than the
+     * curve it is read from. Zero means "unknown", which makes any uncertainty
+     * derived from it optimistic, so calibrated constants should always set it.
+     */
+    val modelRmseMm: Double = 0.0,
+) {
+
+    /**
+     * Scale a pixel measurement from a [frameHeightPx]-tall frame to
+     * reference px.
+     *
+     * Scaling is by HEIGHT, not width. The module's ISP produces every 4:3
+     * mode as a centred horizontal crop of the native 16:9 mode followed by a
+     * uniform scale (see [CameraIntrinsics.croppedAndScaledTo]), so focal
+     * length in pixels — and therefore any measured separation — tracks the
+     * height ratio. Width would be right only between two modes of the same
+     * aspect ratio: going 1280x720 -> 640x480 the true factor is 480/720 =
+     * 0.667, where the width ratio would wrongly say 0.5, a 33% depth error.
+     */
+    fun toReferencePx(px: Double, frameHeightPx: Int): Double =
+        px * referenceHeightPx / frameHeightPx
+
+    /**
+     * Depth from this calibration's declared [observable], measured on a
+     * [frameHeightPx]-tall frame.
+     *
+     * The caller must pass the quantity [observable] names — signed du or
+     * Euclidean separation. The inversion is the same either way
+     * (`Z = C + Q/(value - P)`); only the fitted constants differ.
+     */
+    fun zFromObservable(valuePx: Double, frameHeightPx: Int): Double? {
+        val g = toReferencePx(valuePx, frameHeightPx)
+        val denom = g - gapP
+        // Beyond the crossover gapQ < 0 and the value sits below gapP, so denom
+        // must be negative — the same sign condition for both observables.
+        if (gapQ == 0.0 || denom * gapQ <= 0.0) return null
+        return gapC + gapQ / denom
+    }
+
+    /** Legacy name for [zFromObservable], kept for the Euclidean fit's tests. */
+    fun zFromGap(gapPx: Double, frameHeightPx: Int): Double? =
+        zFromObservable(gapPx, frameHeightPx)
+
+    /**
+     * How many millimetres of depth one reference pixel of the observable is
+     * worth at depth [zMm] — the derivative dZ/d(observable).
+     *
+     * This is why the same detector is far more precise up close: on the
+     * current fit it runs 0.07 mm/px at 25 mm and 1.31 mm/px at 130 mm, a
+     * factor of 19. Any honest uncertainty has to scale with it.
+     */
+    fun sensitivityMmPerPx(zMm: Double): Double {
+        if (gapQ == 0.0) return Double.POSITIVE_INFINITY
+        val dz = zMm - gapC
+        return dz * dz / kotlin.math.abs(gapQ)
+    }
+
+    /** Expected gap at depth [zMm], reference px; null when unphysical. */
+    fun gapAtZ(zMm: Double): Double? {
+        val dz = zMm - gapC
+        if (dz <= 0.0) return null
+        return gapP + gapQ / dz
+    }
+
+    /** Expected vertical offset (rightV - leftV) at depth [zMm], reference px. */
+    fun verticalOffsetAtZ(zMm: Double): Double = verticalP + verticalQ / zMm
+
+    /**
+     * Depth from one spot's u via its fitted A + B/Z model.
+     *
+     * Unlike a separation, an absolute u is not crop-invariant: converting it
+     * needs the horizontal crop offset undone as well as the scale, because
+     * the 4:3 modes are a centred crop of the native 16:9 frame.
+     */
+    private fun zFromSpotModel(
+        u: Double,
+        a: Double,
+        b: Double,
+        frameWidthPx: Int,
+        frameHeightPx: Int,
+    ): Double? {
+        val scale = referenceHeightPx.toDouble() / frameHeightPx
+        // Half-width of this frame and of the reference, in reference px.
+        val frameHalfWidthRef = frameWidthPx * scale / 2.0
+        val uRef = (u * scale - frameHalfWidthRef) + referenceWidthPx / 2.0
+        val denom = uRef - a
+        if (b == 0.0 || denom * b <= 0.0) return null
+        return b / denom
+    }
+
+    fun zFromImageLeftU(u: Double, frameWidthPx: Int, frameHeightPx: Int): Double? =
+        zFromSpotModel(u, imageLeftA, imageLeftB, frameWidthPx, frameHeightPx)
+
+    fun zFromImageRightU(u: Double, frameWidthPx: Int, frameHeightPx: Int): Double? =
+        zFromSpotModel(u, imageRightA, imageRightB, frameWidthPx, frameHeightPx)
+
+    fun isInRange(zMm: Double): Boolean = zMm in minZMm..maxZMm
+
+    /**
+     * Depth at which this model's gap reaches zero — the beam crossover as
+     * this device actually behaves (gap = 0 at Z = C - Q/P). Null when the
+     * model never crosses (P = 0) or the crossing is behind the camera.
+     * Ground truth on the real unit showed the CAD's 50.5 mm crossover to
+     * be nowhere near reality, so validity guards must use this, not CAD.
+     */
+    val crossoverZMm: Double?
+        get() {
+            if (gapP == 0.0) return null
+            val z = gapC - gapQ / gapP
+            return if (z > 0.0) z else null
+        }
+
+    companion object {
+
+        /**
+         * Fraction of the reference frame height that the spots' vertical
+         * offset must exceed before it is trusted to identify which laser is
+         * which — and therefore to give du a sign.
+         *
+         * Shared by the fit and the estimator on purpose: if they disagreed
+         * about identity, a calibration fitted on signed du could be inverted
+         * with the opposite sign and report a depth on the wrong side of the
+         * beam crossover.
+         */
+        const val IDENTITY_MIN_DV_REF_FRACTION = 0.05
+
+        /**
+         * CALIBRATION IN USE — fit of 2026-08-28 on the ACTUAL TEST STAND,
+         * 80 deg lens, 5.00 in stand height.
+         *
+         * 11 points, one frame each, 60-133.5 mm at directly measured
+         * standoffs, fitted against [DepthObservable.SIGNED_DU] using
+         * [LaserCandidateFinder]'s centroids.
+         *
+         *   in-sample MAE 1.34 mm, RMSE 1.72 mm, max 4.61 mm
+         *   leave-one-out MAE 1.79 mm, RMSE 2.15 mm, max 5.40 mm
+         *
+         * This replaces [FITTED_DATASET6_640x480] because of the DATUM, not the
+         * optics. Predictions from that fit came in 15-21 mm low across the
+         * whole range - a near-constant offset, which is what a different
+         * measurement reference looks like. Refitting moves C from 0.45 to
+         * 17.91 mm, a shift of +17.46 mm, while P and Q move only 5-10%:
+         * same lens, same beams, standoff measured from a point about 17.5 mm
+         * further back. The beam crossover corroborates it, moving 46.95 ->
+         * 66.72 mm, since 46.95 + 17.46 = 64.4.
+         *
+         * The consequence worth remembering: a calibration is only valid for
+         * the rig datum it was measured against. Measuring standoff from a
+         * different face on the same hardware invalidates it as surely as
+         * changing the lens would.
+         *
+         * One capture is excluded, labelled 46.0 mm. Its detection is not in
+         * doubt - both spots score 0.52 and 0.41 with bloom 88 and 114 and all
+         * 8 sectors lit - but its du of -52.7 px corresponds to about 78 mm on
+         * this curve, disagreeing with its label by some 32 mm, and it is the
+         * only point below 60 mm. A mis-recorded standoff rather than a
+         * detection failure. Including it drives in-sample MAE from 1.34 mm to
+         * 7.49 mm and drags C to the parameter scan's floor.
+         *
+         * Weaker than the 1.08 mm of dataset 6 largely because this set is 11
+         * single frames rather than 40 with repeats. A sweep with repeats on
+         * this stand, especially below 60 mm, would tighten it and extend the
+         * near end.
+         */
+        val FITTED_STAND_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = -363.0297,
+            gapQ = 17717.7516,
+            gapC = 17.9100,
+            verticalP = 119.7161,
+            verticalQ = -1837.0370,
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            bandCenterV = 211.7,
+            bandHalfHeightPx = 120.0,
+            // Measured span 60-133.5 mm padded by the fit's held-out maximum.
+            minZMm = 55.0,
+            maxZMm = 139.0,
+            calibrated = true,
+            source = "fit 2026-08-28, test stand, 80deg lens (11 pts, 60-133.5mm, LOO MAE 1.79mm)",
+            observable = DepthObservable.SIGNED_DU,
+            modelRmseMm = 2.154,
+        )
+
+        /**
+         * CALIBRATION IN USE on a fresh install � the 2026-09-09 field datum
+         * for the near range, measured on the tablet's own stand.
+         *
+         * This is [FITTED_STAND_640x480] with its DATUM re-solved, and nothing
+         * else. It is not a new optical fit: P and Q are inherited verbatim,
+         * which is why it is written as a `copy` rather than a fresh literal �
+         * the two curves describe the same lens and the same beams, and a
+         * transcription slip that let P or Q drift here would be invisible.
+         *
+         * ## Provenance
+         *
+         * 15 captures at 1280x720, 25-57 mm, taken through the in-app
+         * calibration flow and read back off the unit
+         * (`laser_calibration.json`, 2026-09-09 16:36). [FieldCalibrator] fits
+         * them as [FieldCalibrator.Mode.DATUM_ONLY]:
+         *
+         *   in-sample RMSE 1.475 mm, held-out RMSE 1.581 mm
+         *   0 of 15 captures screened as mis-pairs
+         *
+         * Mode is datum-only because the set spans 32 mm against
+         * [FieldCalibrator.MIN_SPAN_MM]'s 40 mm, so the full three-parameter
+         * refit is never attempted. That gate is doing its job here rather
+         * than getting in the way: an unconstrained fit on this set reaches
+         * only 1.115 mm in-sample for three times the freedom, and would be
+         * extrapolating past 57 mm on 32 mm of evidence.
+         *
+         * ## Why the datum moved 16.87 mm
+         *
+         * C goes 17.9100 -> 1.0400. That is the same class of change as the one
+         * [FITTED_STAND_640x480]'s own comment describes, in the same
+         * direction of reasoning: standoff is now measured from a face nearer
+         * the target, so the curve shifts bodily and its shape does not. The
+         * range it is trusted over moves with it � 23.4-58.6 mm here against
+         * 55-139 mm � because these captures are near-field and say nothing
+         * about 139 mm.
+         *
+         * The consequence worth remembering is the one that made this constant
+         * necessary: a shipped datum can only ever be right for the rig it was
+         * measured on. This one is right for the current stand, which is what
+         * a fresh install should assume; a unit mounted differently still needs
+         * the in-app calibration, and [FieldCalibrator] refits on top of this
+         * curve exactly as it did on top of the old one.
+         *
+         * ## Known limitation
+         *
+         * One capture labelled 30.0 mm reads 34.56 mm. Its du of 248.2 px sits
+         * within 6 px of the 35 mm captures' 242.4 px, which is the signature
+         * of a mis-paired frame rather than of shape error, but at 4.6 mm off
+         * the trend it survives [FieldCalibrator.OUTLIER_FLOOR_MM]'s 10 mm
+         * screen. It is kept deliberately, so that this constant reproduces
+         * what the unit actually reports today; excluding it is a change to
+         * make with a re-measured capture, not by hand-editing the set.
+         */
+        val FITTED_STAND_NEAR_640x480 = FITTED_STAND_640x480.copy(
+            gapC = 1.0400,
+            // finish() pads the measured 25-57 mm span by the held-out RMSE.
+            minZMm = 23.4,
+            maxZMm = 58.6,
+            source = "field datum 2026-09-09, test stand, 80deg lens " +
+                "(15 pts, 25-57mm, datum-only, held-out RMSE 1.58mm)",
+            modelRmseMm = 1.581,
+        )
+
+        /**
+         * Superseded by [FITTED_STAND_640x480], which measures standoff from
+         * the test stand's datum rather than this rig's. Fit of 2026-08-28,
+         * "dataset 6", the first taken
+         * with the 80 deg OV9734 replacing the 100 deg one.
+         *
+         * 40 frames over 20 distances, 30-125 mm in 5 mm steps, two repeats
+         * each, flat target square-on, fitted against [DepthObservable.SIGNED_DU]
+         * using [LaserCandidateFinder]'s centroids.
+         *
+         *   in-sample MAE 1.01 mm, RMSE 1.26 mm, max 3.46 mm
+         *   leave-one-frame-out MAE 1.08 mm, RMSE 1.35 mm
+         *   leave-one-distance-out MAE 1.19 mm, max 3.86 mm
+         *   du repeats agree to 0.09-4.78 px within a distance
+         *
+         * The lens swap is independently confirmed by this fit. fx scales by
+         * tan(50)/tan(40) = 1.42, so P and Q should scale with it and C, an
+         * axial distance, should not. Predicted from the 100 deg fit against
+         * measured here: P -361.9 vs -344.5 (5% out), crossover 49.5 mm vs
+         * 46.95 mm (5% out), C small in both. Q is 21% off the prediction,
+         * which is the one term that does not line up.
+         *
+         * Accuracy is worse than the 0.63 mm the 100 deg lens managed on
+         * dataset 4, and the residuals say why: they bow systematically
+         * (negative through 55-90 mm, positive at both ends) rather than
+         * scattering, which is the signature of a functional form that does not
+         * quite describe the device. A monotone LUT over the same points was
+         * compared and came out level (1.11 mm against 1.19 mm held-out, with a
+         * worse maximum), so the analytic form is kept and the bow is left as a
+         * known limitation rather than papered over with interpolation.
+         *
+         * This supersedes [FITTED_DATASET4_640x480] for the current hardware.
+         * That fit is more accurate but describes the 100 deg lens, so it is
+         * simply wrong for this camera.
+         *
+         * Two of the 44 captures could not be measured and are excluded:
+         *  - 25 mm, where the second spot is not in the candidate list at all -
+         *    nothing near its expected position has more than background-level
+         *    bloom. A detection limit at close range, not a scoring choice.
+         *  - 130 mm, where the true partner is present but loses to a larger,
+         *    dimmer-bloom blob. Under this model that mis-pair inverts to no
+         *    physical depth, so the app refuses those frames rather than
+         *    reporting a wrong number - which is the behaviour wanted.
+         */
+        val FITTED_DATASET6_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = -344.4657,
+            gapQ = 16018.4806,
+            gapC = 0.4500,
+            verticalP = 112.8967,
+            verticalQ = -589.7533,
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            bandCenterV = 211.7,
+            bandHalfHeightPx = 120.0,
+            // Measured span 30-125 mm padded by the fit's held-out maximum.
+            // With always-report mode this bounds where a reading is UNFLAGGED,
+            // not where one is produced.
+            minZMm = 26.0,
+            maxZMm = 129.0,
+            calibrated = true,
+            source = "fit 2026-08-28, dataset 6, 80deg lens (40 pts, 30-125mm, LOO MAE 1.08mm)",
+            observable = DepthObservable.SIGNED_DU,
+            modelRmseMm = 1.346,
+        )
+
+        /**
+         * Superseded by [FITTED_DATASET6_640x480] when the 100 deg lens was
+         * replaced. Fit of 2026-08-27, "dataset 4": a new test
+         * environment with directly measured standoffs, camera square-on
+         * (0 deg), no stand height recorded.
+         *
+         * 22 points, one frame each, 25-130 mm in 5 mm steps, fitted against
+         * [DepthObservable.SIGNED_DU] using [LaserCandidateFinder]'s centroids.
+         *
+         *   in-sample MAE 0.547 mm, RMSE 0.675 mm, max 1.429 mm
+         *   leave-one-out MAE 0.631 mm, RMSE 0.766 mm, max 1.605 mm
+         *   monotone over every point: du runs 193.9 -> -149.7 px
+         *
+         * The best calibration taken on this hardware, and the first whose
+         * parameters are physically coherent:
+         *
+         *  - C = -6.71 mm is a plausible camera axial offset. Earlier fits
+         *    pinned at -29, -35 and -200 mm, values no camera position could
+         *    explain, meaning the form was absorbing something else (most
+         *    likely target tilt).
+         *  - The fitted zero-crossing, 49.51 mm, matches the measured crossover
+         *    at about 50 mm. Earlier fits disagreed with their own data here.
+         *  - The |dv| model tracks the measurements to 0.73 px mean / 1.87 px
+         *    max, tight enough for the vertical offset to work as a real
+         *    pair-validation check rather than a formality.
+         *
+         * A monotone LUT over the same points was compared and lost on held-out
+         * error (0.760 mm against 0.631 mm), so the analytic inverse-depth form
+         * is used.
+         *
+         * One frame was excluded from the fit: the 20 mm capture, whose pair
+         * score was exactly zero, du 28 px where the trend requires >193, and
+         * |dv| 2.5 px against 24-56 px elsewhere — a detection failure, not a
+         * measurement. Including it moved MAE from 0.55 mm to 5.78 mm. The app
+         * still attempts a depth on such frames; it simply flags them.
+         */
+        val FITTED_DATASET4_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = -254.7893,
+            gapQ = 14324.2043,
+            gapC = -6.7100,
+            verticalP = 62.8737,
+            verticalQ = -1004.3950,
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            bandCenterV = 146.0,
+            bandHalfHeightPx = 120.0,
+            // Measured span 25-130 mm, padded by the fit's max residual. With
+            // always-report mode this bounds where a reading is UNFLAGGED, not
+            // where one is produced.
+            minZMm = 23.0,
+            maxZMm = 132.0,
+            calibrated = true,
+            source = "fit 2026-08-27, dataset 4 (22 pts, 25-130mm, LOO MAE 0.63mm)",
+            observable = DepthObservable.SIGNED_DU,
+            modelRmseMm = 0.766,
+        )
+
+        /**
+         * Superseded by [FITTED_DATASET4_640x480]. Fit of all 28 frames of "dataset 3"
+         * (2026-08-26 evening), 10 distances 12.5-35 mm, three repeats each,
+         * camera square-on (0 deg), stand height 5.0 in.
+         *
+         * Every frame is included by explicit instruction, with no
+         * repeatability screening. What that costs, measured:
+         *
+         *   in-sample MAE 5.65 mm, RMSE 8.34 mm, max 26.11 mm
+         *   leave-one-frame-out MAE 5.98 mm, max 24.18 mm
+         *   spread of the three repeats at one distance: up to 34.9 mm
+         *
+         * The dominant term is disagreement BETWEEN repeats at the same
+         * labelled standoff, not model error: du varies by 19-192 px within a
+         * distance group and the pair axis by up to 35 deg, which for a laser
+         * baseline rigidly fixed to the camera means the head moved between
+         * captures. C also pins at the parameter scan's floor, so the fit is
+         * degenerate and the curve is close to linear over this span.
+         *
+         * Treat readings from this calibration as indicative. It is kept as the
+         * active constant because measuring on every capture was asked for
+         * ahead of accuracy; [FITTED_DATASET2_640x480] remains the most
+         * accurate fit taken on this hardware (0.46 mm), for a different laser
+         * angle and stand height.
+         */
+        val FITTED_DATASET3_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = -691.4513,
+            gapQ = 173214.6763,
+            gapC = -200.0000,
+            verticalP = 76.4918,
+            verticalQ = -644.9738,
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            bandCenterV = 161.6,
+            bandHalfHeightPx = 120.0,
+            // The measured span, lightly padded. With DepthEstimator in
+            // always-report mode this bounds where a reading is UNFLAGGED
+            // rather than where one is produced at all.
+            minZMm = 11.0,
+            maxZMm = 38.0,
+            calibrated = true,
+            source = "fit 2026-08-27, dataset 3 all-frames (28 pts, 12.5-35mm, MAE 5.65mm)",
+            observable = DepthObservable.SIGNED_DU,
+        )
+
+        /**
+         * Current device calibration — refit of 2026-08-27 over "dataset 2",
+         * the sweep taken after the laser angles were adjusted.
+         *
+         * 15 points over 7 distances (20-37.5 mm), two to three repeats each,
+         * camera 10 deg off-normal, stand height 5.5 in, LED 50%, spots on a
+         * brake pad face. Fitted against [DepthObservable.SIGNED_DU] using
+         * [LaserCandidateFinder]'s centroids.
+         *
+         *   in-sample MAE 0.46 mm, max 1.02 mm
+         *   leave-one-frame-out MAE 0.57 mm
+         *   leave-one-distance-out MAE 0.77 mm, max 2.29 mm
+         *
+         * This SUPERSEDES an earlier fit of the same images that reported
+         * 0.40 mm. That figure was measured against the wrong ground truth: the
+         * filename format used one decimal, so quarter-centimetre standoffs were
+         * rounded (a 2.25 cm setting was written `d2.3cm`), putting four of
+         * eight labels 0.5 mm out. The numbers here are slightly worse and
+         * actually correct. Two groups the pre-fit audit rejected are also
+         * excluded: 27.5 mm, where one frame's spot sat on a different facet,
+         * and 55 mm.
+         *
+         * Range is 20-37.5 mm padded by the fit's own residual, and no wider:
+         *
+         *  - Above it the beams pass their crossover (measured between 37.5 and
+         *    40 mm) and du stops being monotone — 47.5 mm reads -16.6 px,
+         *    50 mm -28.0 px, 52.5 mm -23.3 px — while repeating to 0.1 px, so
+         *    the spots are landing on different facets rather than one plane.
+         *    Held-out error over the full span is 1.65 mm against 0.77 mm here.
+         *  - C = -29.2 mm is not physically interpretable as a camera axial
+         *    offset (that is a few mm at most), so the form is absorbing
+         *    something else — most likely the 10 deg tilt, which puts the two
+         *    spots 0.3-1.2 mm apart in depth in a du-dependent way. The fitted
+         *    zero crossing (42.6 mm) disagreeing with the measured one is the
+         *    same tell. Do not extrapolate.
+         *
+         * The trajectory band is vestigial for the app, which now measures with
+         * [LaserCandidateFinder] (whole frame, no band); it is kept for
+         * [LaserSpotDetector], which is retained only for its own tests.
+         */
+        val FITTED_DATASET2_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = -255.9600,
+            gapQ = 18365.3619,
+            gapC = -29.1700,
+            // |dv| = vP + vQ/Z from the same 16 points. Fitted on the
+            // MAGNITUDE, matching how DepthEstimator validates it.
+            verticalP = 24.0841,
+            verticalQ = 1148.2749,
+            // Per-spot u(Z) models need a real optical centre; intrinsics are
+            // still nominal and unconfirmed, so the cross-check stays off.
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            bandCenterV = 154.3,
+            bandHalfHeightPx = 120.0,
+            // Measured span 20-38 mm, padded by 1 mm at each end. The pad is
+            // the model's own residual (max 0.76 mm): without it the endpoint
+            // frames invert to 38.2-38.6 mm and are refused by the range check
+            // as being outside the very calibration they came from. It stays
+            // well clear of 40 mm, where the post-crossover data went bad.
+            minZMm = 19.0,
+            maxZMm = 38.5,
+            calibrated = true,
+            source = "fit 2026-08-27, dataset 2 rev2 (15 pts, 20-37.5mm, MAE 0.46mm, LOO 0.77mm)",
+            observable = DepthObservable.SIGNED_DU,
+        )
+
+        /**
+         * Empirical fit from the `test rig pictures/` capture set, 2026-08-24.
+         *
+         * Fitted against the five captures of test set 0 — the only complete,
+         * internally consistent sweep in that data (15, 20, 25, 30, 35 mm).
+         * Residuals: mean 0.12 mm, max 0.25 mm.
+         *
+         * Set 2's three usable captures were EXCLUDED. They trace the same
+         * curve shape but sit at a near-constant offset (-4.22, -4.66,
+         * -4.91 mm; mean -4.59), i.e. that session measured standoff from a
+         * different reference face. Folding them in degrades the fit to
+         * 2.08 mm mean / 3.04 mm max without making either session correct,
+         * so the coherent sweep wins and the offset is reported instead.
+         * Set 1 contributes only one usable capture, which lands -0.93 mm
+         * from this model — consistent with set 0 inside detector noise.
+         *
+         * Two independent checks on the fit:
+         *  - The implied beam crossover is 9.18 mm. That is exactly where the
+         *    captures show the two spots physically merged: every 5 mm frame
+         *    is a single blob, and 10 mm predicts a separation of only ~7 px.
+         *    Neither distance is measurable, which is why the detector's
+         *    bloom gate refuses those frames rather than guessing.
+         *  - Roll comes out at ~32 deg from dv/du and is stable to +-0.5 deg
+         *    across the whole set, matching a rigid camera mount.
+         *
+         * This supersedes the CAD-nominal seed, which put the crossover at
+         * 50.5 mm and the working range at 60-500 mm — both wrong by enough
+         * to make every estimate invalid.
+         */
+        val FITTED_TEST_RIG_640x480 = LaserCalibration(
+            referenceWidthPx = 640,
+            referenceHeightPx = 480,
+            gapP = 249.556,
+            gapQ = -4232.789,
+            gapC = -7.780,
+            // dv = vP + vQ/Z fitted from the same five captures; this is the
+            // camera's roll expressed against depth, used only as a sanity
+            // cue on the spot pair.
+            verticalP = 115.95,
+            verticalQ = -1252.6,
+            // Per-spot u(Z) models need cx and a known roll; this data has
+            // neither pinned down, so the cross-check stays disabled.
+            imageLeftA = 0.0,
+            imageLeftB = 0.0,
+            imageRightA = 0.0,
+            imageRightB = 0.0,
+            perSpotCalibrated = false,
+            // The spots track a band across the frame centre; measured v
+            // spanned 177-261 px over the set.
+            bandHalfHeightPx = 140.0,
+            bandCenterV = 219.0,
+            // Trusted span. Below ~13 mm the spots merge toward the 9.18 mm
+            // crossover; above ~40 mm the separation is close enough to its
+            // 249.6 px asymptote that 1 px of error costs ~0.7 mm.
+            minZMm = 13.0,
+            maxZMm = 40.0,
+            calibrated = true,
+            source = "fit 2026-08-24, test rig set 0 (5 pts, 15-35mm, max err 0.25mm)",
+            // Fitted against the hypotenuse and left that way: its 0.25 mm
+            // result is validated on its own captures. A du-based calibration
+            // for the current unit must come from a new fit, never from
+            // reinterpreting these constants.
+            observable = DepthObservable.EUCLIDEAN_SEPARATION,
+        )
+
+        /**
+         * Uncalibrated seed derived purely from CAD geometry and nominal
+         * intrinsics: P = 2*fx*T, Q = -2*fx*K, C = 0, no vertical offset,
+         * a wide trajectory band centered on cy.
+         */
+        fun fromNominal(
+            geometry: LaserGeometry = LaserGeometry.CAD_NOMINAL,
+            intrinsics: CameraIntrinsics = CameraIntrinsics.NOMINAL_UNCALIBRATED_640x480,
+            minZMm: Double = 60.0,
+            maxZMm: Double = 500.0,
+        ): LaserCalibration = LaserCalibration(
+            referenceWidthPx = intrinsics.widthPx,
+            referenceHeightPx = intrinsics.heightPx,
+            gapP = 2 * intrinsics.fx * geometry.tanTheta,
+            gapQ = -2 * intrinsics.fx * geometry.kMm,
+            gapC = 0.0,
+            verticalP = 0.0,
+            verticalQ = 0.0,
+            // Beyond the crossover: image-left spot = right-mounted laser.
+            imageLeftA = intrinsics.cx - intrinsics.fx * geometry.tanTheta,
+            imageLeftB = intrinsics.fx * geometry.kMm,
+            imageRightA = intrinsics.cx + intrinsics.fx * geometry.tanTheta,
+            imageRightB = -intrinsics.fx * geometry.kMm,
+            perSpotCalibrated = false,
+            // Camera roll is unconstrained and per-spot vertical tilt can be
+            // several degrees, so before calibration the band must be generous.
+            bandHalfHeightPx = 0.35 * intrinsics.heightPx,
+            bandCenterV = intrinsics.cy,
+            minZMm = minZMm,
+            maxZMm = maxZMm,
+            calibrated = false,
+            source = "CAD nominal (uncalibrated)",
+            // P = 2*fx*tan(theta) is the du asymptote: the CAD seed describes
+            // the horizontal offset, not the hypotenuse.
+            observable = DepthObservable.SIGNED_DU,
+        )
+
+        /**
+         * Solves P, Q and C for [objective].
+         *
+         * With C fixed, `du = P + Q*x` where `x = 1/(Z-C)` is an ordinary
+         * linear fit, so C is the only term needing a search. [FitObjective.PIXEL]
+         * scores each candidate C on the linear fit's own pixel residual;
+         * [FitObjective.DEPTH] scores it on the depth the resulting curve
+         * reports, then refines all three terms by coordinate descent, because
+         * the per-C linear solve is optimal in pixels and only approximate in
+         * millimetres.
+         */
+        private fun solveGapTerms(
+            points: List<CalibrationPoint>,
+            ys: List<Double>,
+            objective: FitObjective,
+            cSearchMm: ClosedFloatingPointRange<Double>,
+        ): Triple<Double, Double, Double>? {
+            // Three points determine three parameters, so a C search only adds
+            // information from the fourth onwards. DEPTH always searches: its
+            // whole purpose is to reject the degenerate C the pixel objective
+            // walks into.
+            val cCandidates = if (points.size >= 4 || objective == FitObjective.DEPTH) {
+                generateSequence(cSearchMm.start) { it + 0.05 }
+                    .takeWhile { it <= cSearchMm.endInclusive }
+                    .toList()
+            } else {
+                listOf(0.0)
+            }
+            val n = points.size
+            val zs = points.map { it.distanceMm }
+
+            /** Depth-space RMSE of a candidate curve; infinite if any point is unphysical. */
+            fun depthCost(pp: Double, qq: Double, cc: Double): Double {
+                var acc = 0.0
+                for (i in 0 until n) {
+                    val denom = ys[i] - pp
+                    if (qq == 0.0 || denom * qq <= 0.0) return Double.POSITIVE_INFINITY
+                    val e = (cc + qq / denom) - zs[i]
+                    acc += e * e
+                }
+                return acc / n
+            }
+
+            var best: Triple<Double, Double, Double>? = null
+            var bestErr = Double.MAX_VALUE
+            for (c in cCandidates) {
+                if (zs.any { it - c <= 0.0 }) continue
+                val xs = zs.map { 1.0 / (it - c) }
+                val mx = xs.average()
+                val my = ys.average()
+                val sxx = xs.sumOf { (it - mx) * (it - mx) }
+                if (sxx == 0.0) continue
+                val sxy = xs.indices.sumOf { (xs[it] - mx) * (ys[it] - my) }
+                val q = sxy / sxx
+                val p = my - q * mx
+                val err = when (objective) {
+                    FitObjective.PIXEL -> xs.indices.sumOf {
+                        val e = ys[it] - (p + q * xs[it]); e * e
+                    } / n
+                    FitObjective.DEPTH -> depthCost(p, q, c)
+                }
+                if (err < bestErr) {
+                    bestErr = err
+                    best = Triple(p, q, c)
+                }
+            }
+            if (objective == FitObjective.PIXEL || best == null) return best
+
+            // Coordinate descent on the depth cost, halving the step whenever a
+            // full sweep fails to improve. Cheap, derivative-free and cannot
+            // move away from the scanned starting point.
+            var (p, q, c) = best
+            var err = bestErr
+            var sp = kotlin.math.abs(p) * 0.02
+            var sq = kotlin.math.abs(q) * 0.02
+            var sc = 1.0
+            repeat(200) {
+                var improved = false
+                for ((dp, dq, dc) in listOf(
+                    Triple(sp, 0.0, 0.0), Triple(-sp, 0.0, 0.0),
+                    Triple(0.0, sq, 0.0), Triple(0.0, -sq, 0.0),
+                    Triple(0.0, 0.0, sc), Triple(0.0, 0.0, -sc),
+                )) {
+                    val cc = c + dc
+                    if (zs.any { it - cc <= 0.0 }) continue
+                    val e = depthCost(p + dp, q + dq, cc)
+                    if (e < err - 1e-12) {
+                        err = e; p += dp; q += dq; c = cc; improved = true
+                    }
+                }
+                if (!improved) {
+                    sp *= 0.5; sq *= 0.5; sc *= 0.5
+                }
+            }
+            return Triple(p, q, c)
+        }
+
+        /**
+         * Least-squares fit of the gap model from measured points (>= 3,
+         * spanning the working range, per the handoff's recommendation).
+         *
+         * With C fixed, g = P + Q*x where x = 1/(Z-C) is a linear fit; C
+         * itself (camera axial position, expected within +-1.5 mm plus
+         * housing tolerance) is found by scanning when 4+ points exist,
+         * otherwise held at 0.
+         */
+        fun fitGapModel(
+            points: List<CalibrationPoint>,
+            referenceWidthPx: Int,
+            referenceHeightPx: Int,
+            observable: DepthObservable = DepthObservable.SIGNED_DU,
+            objective: FitObjective = FitObjective.PIXEL,
+            cSearchMm: ClosedFloatingPointRange<Double> = -5.0..5.0,
+        ): LaserCalibration {
+            require(points.size >= 3) { "gap-model fit needs >= 3 known distances" }
+            val ys = points.map {
+                it.observed(observable, IDENTITY_MIN_DV_REF_FRACTION * referenceHeightPx)
+            }
+            val (p, q, c) = requireNotNull(
+                solveGapTerms(points, ys, objective, cSearchMm),
+            ) { "gap-model fit failed" }
+
+            // Vertical-offset model dv = vP + vQ/Z from the same points, fitted
+            // on the MAGNITUDE. The sign of rightV - leftV depends on which
+            // image side the upper spot is on, and that swaps across the beam
+            // crossover: a set spanning it mixes +76 and -76 px and the signed
+            // fit averages them into nonsense. The estimator validates |dv|
+            // against |expected| for the same reason, so both ends agree.
+            val vxs = points.map { 1.0 / it.distanceMm }
+            val vys = points.map { kotlin.math.abs(it.verticalOffsetPx) }
+            val vmx = vxs.average()
+            val vmy = vys.average()
+            val vsxx = vxs.sumOf { (it - vmx) * (it - vmx) }
+            val vq = if (vsxx == 0.0) 0.0 else {
+                vxs.indices.sumOf { (vxs[it] - vmx) * (vys[it] - vmy) } / vsxx
+            }
+            val vp = vmy - vq * vmx
+
+            // Per-spot u(Z) = A + B/Z fits (C held at 0 — the shared-C
+            // refinement matters less than the cx/roll absorption).
+            fun linFit(ys: List<Double>): Pair<Double, Double> {
+                val xs = points.map { 1.0 / it.distanceMm }
+                val mx = xs.average()
+                val my = ys.average()
+                val sxx = xs.sumOf { (it - mx) * (it - mx) }
+                val b = if (sxx == 0.0) 0.0 else {
+                    xs.indices.sumOf { (xs[it] - mx) * (ys[it] - my) } / sxx
+                }
+                return (my - b * mx) to b
+            }
+            val (la, lb) = linFit(points.map { it.leftU })
+            val (ra, rb) = linFit(points.map { it.rightU })
+
+            val allV = points.flatMap { listOf(it.leftV, it.rightV) }
+            val bandCenter = (allV.min() + allV.max()) / 2.0
+            val bandHalf = ((allV.max() - allV.min()) / 2.0 + 0.06 * referenceHeightPx)
+                .coerceAtLeast(0.10 * referenceHeightPx)
+            val zs = points.map { it.distanceMm }
+            return LaserCalibration(
+                referenceWidthPx = referenceWidthPx,
+                referenceHeightPx = referenceHeightPx,
+                gapP = p, gapQ = q, gapC = c,
+                verticalP = vp, verticalQ = vq,
+                imageLeftA = la, imageLeftB = lb,
+                imageRightA = ra, imageRightB = rb,
+                perSpotCalibrated = true,
+                bandHalfHeightPx = bandHalf,
+                bandCenterV = bandCenter,
+                // Trust the fit only over (roughly) the measured span.
+                minZMm = zs.min() * 0.8,
+                maxZMm = zs.max() * 1.25,
+                calibrated = true,
+                source = "empirical fit of ${points.size} points (${observable.name})",
+                observable = observable,
+            )
+        }
+
+        /**
+         * Parses calibration points from the documented JSON array format.
+         * Intentionally a minimal flat-field reader (no JSON dependency,
+         * host-JVM testable): each `{...}` object must contain the five
+         * numeric fields named in [CalibrationPoint]'s documentation.
+         */
+        fun parseCalibrationPoints(json: String): List<CalibrationPoint> {
+            // Escaped closing brace: see the note in FieldCalibrationStore.parse.
+            // Android's ICU regex engine rejects a bare "}" that the host JVM
+            // accepts, so an unescaped one throws only on a real device.
+            val objects = Regex("\\{[^{}]*\\}").findAll(json).map { it.value }
+            fun field(obj: String, name: String): Double? =
+                Regex("\"$name\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)")
+                    .find(obj)?.groupValues?.get(1)?.toDouble()
+            return objects.mapNotNull { obj ->
+                val d = field(obj, "distance_mm") ?: return@mapNotNull null
+                CalibrationPoint(
+                    distanceMm = d,
+                    leftU = field(obj, "left_u") ?: return@mapNotNull null,
+                    leftV = field(obj, "left_v") ?: return@mapNotNull null,
+                    rightU = field(obj, "right_u") ?: return@mapNotNull null,
+                    rightV = field(obj, "right_v") ?: return@mapNotNull null,
+                )
+            }.toList()
+        }
+    }
+}
+

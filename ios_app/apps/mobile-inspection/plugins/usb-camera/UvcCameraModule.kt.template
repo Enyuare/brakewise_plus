@@ -1,0 +1,257 @@
+package __PACKAGE_NAME__.uvccamera
+
+import android.hardware.usb.UsbDevice
+import android.util.Log
+import com.facebook.react.bridge.*
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.jiangdg.ausbc.MultiCameraClient
+import com.jiangdg.ausbc.callback.IDeviceConnectCallBack
+import com.jiangdg.ausbc.callback.ICaptureCallBack
+import com.serenegiant.usb.USBMonitor
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.*
+
+class UvcCameraModule(private val reactContext: ReactApplicationContext) :
+    ReactContextBaseJavaModule(reactContext) {
+
+    private var cameraClient: MultiCameraClient? = null
+
+    override fun getName(): String = "UvcCameraModule"
+
+    @ReactMethod
+    fun getDevices(promise: Promise) {
+        try {
+            val client = getOrCreateClient()
+            val devices = getUvcDevices(client)
+
+            val result = Arguments.createArray()
+            devices.forEach { device ->
+                val deviceMap = Arguments.createMap().apply {
+                    putInt("deviceId", device.deviceId)
+                    putInt("vendorId", device.vendorId)
+                    putInt("productId", device.productId)
+                    putString("deviceName", device.deviceName)
+                    putString("productName", device.productName ?: "USB Camera")
+                }
+                result.pushMap(deviceMap)
+            }
+
+            promise.resolve(result)
+        } catch (e: Exception) {
+            promise.reject("GET_DEVICES_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun requestPermission(deviceId: Int, promise: Promise) {
+        try {
+            val client = getOrCreateClient()
+            val devices = getUvcDevices(client)
+            val device = devices.find { it.deviceId == deviceId }
+
+            if (device == null) {
+                promise.reject("DEVICE_NOT_FOUND", "Device with id $deviceId not found")
+                return
+            }
+
+            val success = client.requestPermission(device)
+            promise.resolve(success)
+        } catch (e: Exception) {
+            promise.reject("PERMISSION_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun capturePhoto(promise: Promise) {
+        try {
+            val view = UvcCameraViewManager.currentView
+            if (view == null) {
+                promise.reject("NO_CAMERA_VIEW", "Camera view is not active")
+                return
+            }
+
+            val fileName =
+                "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) +
+                    "_" + UUID.randomUUID() + ".jpg"
+            val photosDir = File(reactContext.filesDir, "photos")
+            photosDir.mkdirs()
+            val photoFile = File(photosDir, fileName)
+            val photoPath = photoFile.absolutePath
+
+            view.capturePhoto(photoPath, object : ICaptureCallBack {
+                override fun onBegin() {
+                    // Capture started
+                }
+
+                override fun onError(error: String?) {
+                    promise.reject("CAPTURE_ERROR", error ?: "Unknown capture error")
+                }
+
+                override fun onComplete(path: String?) {
+                    if (path != null) {
+                        val result = Arguments.createMap().apply {
+                            putString("path", path)
+                            putInt("width", view.lastCaptureWidth)
+                            putInt("height", view.lastCaptureHeight)
+                        }
+                        promise.resolve(result)
+                    } else {
+                        promise.reject("CAPTURE_ERROR", "No path returned")
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            promise.reject("CAPTURE_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun awaitPreviewFrames(count: Int, promise: Promise) {
+        try {
+            val view = UvcCameraViewManager.currentView
+            if (view == null) {
+                promise.reject("NO_CAMERA_VIEW", "Camera view is not active")
+                return
+            }
+            view.awaitPreviewFrames(
+                count.coerceIn(0, 30),
+                onComplete = { promise.resolve(null) },
+                onError = { message -> promise.reject("FRAME_WAIT_ERROR", message) },
+            )
+        } catch (e: Exception) {
+            promise.reject("FRAME_WAIT_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun getPreviewSizes(promise: Promise) {
+        try {
+            val view = UvcCameraViewManager.currentView
+            if (view == null) {
+                promise.reject("NO_CAMERA_VIEW", "Camera view is not active")
+                return
+            }
+
+            val sizes = view.getPreviewSizes()
+            val result = Arguments.createArray()
+            sizes.forEach { size ->
+                val sizeMap = Arguments.createMap().apply {
+                    putInt("width", size.width)
+                    putInt("height", size.height)
+                }
+                result.pushMap(sizeMap)
+            }
+            promise.resolve(result)
+        } catch (e: Exception) {
+            promise.reject("GET_SIZES_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun updateResolution(width: Int, height: Int, promise: Promise) {
+        try {
+            val view = UvcCameraViewManager.currentView
+            if (view == null) {
+                promise.reject("NO_CAMERA_VIEW", "Camera view is not active")
+                return
+            }
+
+            view.updateResolution(width, height)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("UPDATE_RESOLUTION_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun getCurrentResolution(promise: Promise) {
+        try {
+            val view = UvcCameraViewManager.currentView
+            if (view == null) {
+                promise.reject("NO_CAMERA_VIEW", "Camera view is not active")
+                return
+            }
+
+            val size = view.getCurrentResolution()
+            val result = Arguments.createMap().apply {
+                putInt("width", size.first)
+                putInt("height", size.second)
+            }
+            promise.resolve(result)
+        } catch (e: Exception) {
+            promise.reject("GET_RESOLUTION_ERROR", e.message, e)
+        }
+    }
+
+    private fun getOrCreateClient(): MultiCameraClient {
+        if (cameraClient == null) {
+            val activity = reactContext.currentActivity
+                ?: throw IllegalStateException("Activity is not available")
+
+            cameraClient = MultiCameraClient(activity, object : IDeviceConnectCallBack {
+                override fun onAttachDev(device: UsbDevice?) {
+                    sendEvent("onDeviceAttached", device?.let { createDeviceMap(it) })
+                }
+
+                override fun onDetachDec(device: UsbDevice?) {
+                    sendEvent("onDeviceDetached", device?.let { createDeviceMap(it) })
+                }
+
+                override fun onConnectDev(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+                    sendEvent("onDeviceConnected", device?.let { createDeviceMap(it) })
+                }
+
+                override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+                    sendEvent("onDeviceDisconnected", device?.let { createDeviceMap(it) })
+                }
+
+                override fun onCancelDev(device: UsbDevice?) {
+                    sendEvent("onDeviceCanceled", device?.let { createDeviceMap(it) })
+                }
+            })
+            try {
+                cameraClient?.register()
+            } catch (e: Exception) {
+                Log.w("UvcCameraModule", "Failed to register USB monitor: ${e.message}")
+            }
+        }
+        return cameraClient!!
+    }
+
+    private fun getUvcDevices(client: MultiCameraClient): List<UsbDevice> =
+        (client.getDeviceList() ?: emptyList()).filter { it.isUvcCamera() }
+
+    private fun createDeviceMap(device: UsbDevice): WritableMap {
+        return Arguments.createMap().apply {
+            putInt("deviceId", device.deviceId)
+            putInt("vendorId", device.vendorId)
+            putInt("productId", device.productId)
+            putString("deviceName", device.deviceName)
+            putString("productName", device.productName ?: "USB Camera")
+        }
+    }
+
+    private fun sendEvent(eventName: String, params: WritableMap?) {
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit(eventName, params)
+    }
+
+    @ReactMethod
+    fun addListener(eventName: String) {
+        // Required for RN event emitter
+    }
+
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        // Required for RN event emitter
+    }
+
+    override fun onCatalystInstanceDestroy() {
+        cameraClient?.unRegister()
+        cameraClient?.destroy()
+        cameraClient = null
+        super.onCatalystInstanceDestroy()
+    }
+}

@@ -1,0 +1,163 @@
+package __PACKAGE_NAME__.treaddepth.vision
+
+import java.io.File
+
+/**
+ * Reads and writes the field-calibration sample set.
+ *
+ * SAMPLES are persisted, not the fitted constants. Refitting on load costs
+ * milliseconds and means a change to [FieldCalibrator] — a better objective, a
+ * tightened guardrail — improves every unit that has already been calibrated,
+ * instead of leaving a stale curve baked into a file. It also keeps the record
+ * auditable: a technician can see the standoffs that produced a reading.
+ *
+ * The writer is deliberately hand-rolled to match [LaserCalibration]'s existing
+ * reader: no JSON dependency, and it stays testable on the host JVM.
+ */
+object FieldCalibrationStore {
+
+    /**
+     * Name of the file for a tool the app cannot identify.
+     *
+     * This is the ONLY path the field unit ever uses. Its firmware predates
+     * on-board storage and cannot be updated, so it has no UID to key on — and
+     * moving or renaming this file would strand the calibration it is already
+     * running on. New units never write here.
+     */
+    const val FILE_NAME = "laser_calibration.json"
+
+    /**
+     * Per-device file name.
+     *
+     * Before this existed, every tool shared [FILE_NAME], so two tools used
+     * with one tablet silently overwrote each other's calibration — and the
+     * symptom was a plausible-looking wrong depth, not an error. [uid] is the
+     * MCU's 96-bit unique ID as hex, which is stable for the life of the tool.
+     */
+    fun fileNameFor(uid: String?): String {
+        if (uid.isNullOrBlank()) return FILE_NAME
+        // The UID comes from our own decoder and is already hex, but it ends up
+        // in a path, so refuse anything that is not.
+        val safe = uid.filter { it.isLetterOrDigit() }
+        return if (safe.isEmpty()) FILE_NAME else "laser_calibration_$safe.json"
+    }
+
+    fun file(baseDir: File, uid: String? = null): File = File(baseDir, fileNameFor(uid))
+
+    /**
+     * Parses the sample set, tolerating the older five-field point format.
+     *
+     * Legacy files carry no frame size, and the documented convention for them
+     * was 640x480 capture pixels, so that is what they are assumed to be. New
+     * files always record the size, because assuming it is exactly the mistake
+     * that turns a 1280x720 capture into a 50% depth error.
+     */
+    fun parse(json: String): List<FieldCalibrator.Sample> {
+        // The closing brace MUST be escaped. java.util.regex on the host JVM
+        // accepts a bare "}" as a literal, but Android's ICU-backed engine
+        // rejects the whole pattern ("Syntax error in regexp pattern near
+        // index 9"), so this parsed fine in unit tests and threw on every real
+        // device - silently reverting every calibrated unit to the factory
+        // curve. A host-JVM test cannot catch this; only running it can.
+        val objects = Regex("\\{[^{}]*\\}").findAll(json).map { it.value }
+        fun field(obj: String, name: String): Double? =
+            Regex("\"$name\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)")
+                .find(obj)?.groupValues?.get(1)?.toDouble()
+        return objects.mapNotNull { obj ->
+            FieldCalibrator.Sample(
+                distanceMm = field(obj, "distance_mm") ?: return@mapNotNull null,
+                leftU = field(obj, "left_u") ?: return@mapNotNull null,
+                leftV = field(obj, "left_v") ?: return@mapNotNull null,
+                rightU = field(obj, "right_u") ?: return@mapNotNull null,
+                rightV = field(obj, "right_v") ?: return@mapNotNull null,
+                frameWidthPx = field(obj, "frame_width_px")?.toInt() ?: 640,
+                frameHeightPx = field(obj, "frame_height_px")?.toInt() ?: 480,
+            )
+        }.toList()
+    }
+
+    fun serialise(samples: List<FieldCalibrator.Sample>): String = buildString {
+        append("[\n")
+        samples.forEachIndexed { i, s ->
+            append("  {")
+            append("\"distance_mm\": %.2f, ".format(s.distanceMm))
+            append("\"left_u\": %.2f, ".format(s.leftU))
+            append("\"left_v\": %.2f, ".format(s.leftV))
+            append("\"right_u\": %.2f, ".format(s.rightU))
+            append("\"right_v\": %.2f, ".format(s.rightV))
+            append("\"frame_width_px\": ${s.frameWidthPx}, ")
+            append("\"frame_height_px\": ${s.frameHeightPx}")
+            append("}")
+            if (i != samples.lastIndex) append(",")
+            append("\n")
+        }
+        append("]\n")
+    }
+
+    /**
+     * Loads the stored samples, reporting anything that went wrong to [onError].
+     *
+     * A failure here is indistinguishable in its effect from "never calibrated"
+     * — both leave the factory curve in place — so it MUST NOT be silent. A
+     * file the app cannot read (an `adb push` leaves it owned by `shell`, which
+     * the FUSE layer over `Android/data` then denies the app itself) or one
+     * corrupted mid-write would otherwise revert a calibrated unit to factory
+     * with nothing in the log to say so.
+     *
+     * Returning empty rather than throwing is deliberate: the caller builds
+     * initial state from this during construction, and an unreadable
+     * calibration is a reason to fall back, not to fail to start.
+     */
+    fun load(
+        baseDir: File,
+        uid: String? = null,
+        onError: (Throwable) -> Unit = {},
+    ): List<FieldCalibrator.Sample> {
+        val f = file(baseDir, uid)
+        if (!f.exists()) return emptyList()
+
+        val result = runCatching { parse(f.readText()) }
+
+        // Report at most ONE error, and prefer the real one. Reporting both -
+        // the underlying IOException and then "no readable points" - let the
+        // second overwrite the first in every caller that keeps the last, which
+        // masked exactly the distinction worth having: a file that cannot be
+        // READ looks nothing like a file that cannot be PARSED, but both
+        // reverted the unit to the factory curve with the same message.
+        result.exceptionOrNull()?.let {
+            onError(IllegalStateException("$f could not be read: ${it.message}", it))
+            return emptyList()
+        }
+
+        val samples = result.getOrDefault(emptyList())
+        // A present file that yields nothing is also a failure: it means the
+        // format was not understood, not that there is no data.
+        if (samples.isEmpty()) {
+            onError(
+                IllegalStateException(
+                    "$f is ${f.length()} bytes but held no readable calibration points"
+                )
+            )
+        }
+        return samples
+    }
+
+    /**
+     * Writes [samples], or deletes the file when the set is empty.
+     *
+     * Deleting rather than writing `[]` matters: an empty file and a missing
+     * one must both mean "no field calibration, use the factory curve", and
+     * leaving a stub behind invites a reader that treats its presence as
+     * evidence of calibration.
+     */
+    fun save(baseDir: File, samples: List<FieldCalibrator.Sample>, uid: String? = null) {
+        val f = file(baseDir, uid)
+        if (samples.isEmpty()) {
+            f.delete()
+            return
+        }
+        f.parentFile?.mkdirs()
+        f.writeText(serialise(samples))
+    }
+}
+

@@ -1,0 +1,12 @@
+.git
+.gitignore
+.vscode
+.env
+.env.*
+node_modules
+**/node_modules
+apps/mobile-inspection/android
+apps/mobile-inspection/ios
+apps/web-dashboard/dist
+coverage
+*.log

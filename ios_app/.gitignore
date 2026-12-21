@@ -1,5 +1,22 @@
-*.xcodeproj/
-xcuserdata/
-DerivedData/
-build/
+# Dependency directories
+node_modules/
+
+# Production builds
+dist/
+out/
+
+# Caches and logs
+.cache/
+*.log
+
+# Environment files
+.env
+.env.*.local
+.env.local
+
+# IDE configurations
+.idea/
+.vscode/
+
+# OS-specific files
 .DS_Store
